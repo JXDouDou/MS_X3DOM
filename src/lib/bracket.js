@@ -9,7 +9,7 @@
 // ⚠ 尺寸是依《營造法式》常見數字「簡化」的示範，並非精確復原：
 //   栱沒有做卷殺、枓沒有做 䫜（凹弧），相交處沒有開卯口。
 // =============================================================
-import { frustum, box, lathe, translate, merge, bboxSize } from './geometry.js';
+import { frustum, box, lathe, translate, merge, unweld, bboxSize } from './geometry.js';
 
 /**
  * 枓（dou）：由下到上 欹（下窄上寬的台）+ 平（長方塊）+ 耳（開了槽口的上部）。
@@ -72,21 +72,94 @@ function columnProfile({ H, D, shape, taper }) {
 }
 
 /**
+ * 柱礎尺寸，依《營造法式》卷三〈石作制度・柱礎〉：
+ *   「造柱礎之制：其方倍柱之徑。方一尺四寸以下者，每方一尺厚八寸；
+ *     方三尺以上者，厚減方之半；方四尺以上者，以厚三尺為率。
+ *     若造覆盆，每方一尺，覆盆高一寸；每覆盆高一寸，盆唇厚一分。」
+ * 注意：厚度的分界寫的是「尺」，是絕對尺寸，不是分°。
+ *       所以同樣 42 分° 粗的柱子，換材等後柱礎的厚度（換算成分°）會不一樣。
+ * @param {number} D 柱徑（分°）
+ * @param {number} cunPerFen 1 分° = 幾寸（材廣 ÷ 15，由材等決定）
+ * @returns {object} fang/hou/fupenH/chunH 單位是分°；fangChi/houChi 單位是尺；houRule 是套用的條文
+ */
+export function zhuchuSize(D, cunPerFen) {
+  const fang = 2 * D;                        // 其方倍柱之徑
+  const fangChi = (fang * cunPerFen) / 10;   // 分° → 寸 → 尺（10 寸 = 1 尺）
+
+  let houChi, houRule;
+  if (fangChi <= 1.4) {
+    houChi = 0.8 * fangChi;
+    houRule = '方一尺四寸以下，每方一尺厚八寸';
+  } else if (fangChi >= 4) {
+    houChi = 3;
+    houRule = '方四尺以上，以厚三尺為率';
+  } else if (fangChi >= 3) {
+    houChi = fangChi / 2;
+    houRule = '方三尺以上，厚減方之半';
+  } else {
+    // ⚠ 一尺四寸～三尺之間，條文沒有寫。暫定「厚 ÷ 方」從 0.8 線性降到 0.5，待與老師確認
+    const t = (fangChi - 1.4) / (3 - 1.4);
+    houChi = fangChi * (0.8 - 0.3 * t);
+    houRule = '一尺四寸～三尺之間條文未載，暫以內插';
+  }
+
+  const hou = (houChi * 10) / cunPerFen;     // 尺 → 寸 → 分°
+  const fupenH = fang / 10;                  // 每方一尺，覆盆高一寸 → 覆盆高 = 方的 1/10
+  const chunH = fupenH / 10;                 // 每覆盆高一寸，盆唇厚一分 → 盆唇 = 覆盆高的 1/10
+  return { fang, hou, fupenH, chunH, fangChi, houChi, houRule };
+}
+
+/**
+ * 柱礎的形狀：礎石方塊（埋在地下）＋ 覆盆（地面上倒扣的盆）＋ 盆唇（盆頂一圈薄邊）。
+ * ⚠ 以下三點條文沒有寫，是暫定的理解，待與老師確認：
+ *   1. 礎石頂面和地面齊平（y = 0），覆盆露出地面。
+ *   2. 覆盆高「包含」盆唇。
+ *   3. 盆底、盆唇的寬度（見下面 r0、r1）。
+ */
+function zhuchuMesh(D, z) {
+  // 礎石：邊長 = 方，厚 = hou，往下移，讓頂面剛好在 y = 0
+  // unweld：每個面用自己的頂點，整塊設成平滑著色時，方塊的面才不會被抹出漸層
+  const block = unweld(translate(box(z.fang, z.hou, z.fang), [0, -z.hou, 0]));
+
+  // 覆盆：用 lathe 轉出來。剖面是四分之一橢圓（外凸），像倒扣的盆
+  const r0 = 0.8 * D;   // ⚠ 盆底半徑（暫定：直徑 1.6 倍柱徑）
+  const r1 = 0.55 * D;  // ⚠ 盆唇半徑（暫定：比柱身半徑 0.5D 略大一點）
+  const body = z.fupenH - z.chunH; // 盆身高度（扣掉盆唇）
+  const profile = [];
+  const steps = 6;
+  for (let k = 0; k <= steps; k++) {
+    const a = ((k / steps) * Math.PI) / 2;  // 0 → 90°
+    // 底部是垂直往上，越往上越往內收，到頂變成水平
+    profile.push([r1 + (r0 - r1) * Math.cos(a), body * Math.sin(a)]);
+  }
+  profile.push([r1, z.fupenH]); // 盆唇：垂直的一圈薄邊
+  const basin = lathe(profile);
+
+  // 合併成一個網格，整塊設成平滑著色（覆盆的曲面才會圓）。
+  // 方塊已經 unweld 過，所以不會被一起抹圓
+  return { ...merge(block, basin), smooth: true };
+}
+
+/**
  * 依參數產生整組構件。
  * @param {object} p
  * @param {number} p.columnHeight   柱高（分°）
  * @param {number} p.columnDiameter 柱徑（分°）
  * @param {'straight'|'suo'} p.columnShape 柱形
  * @param {number} p.taper 直柱的收分比例（0～0.2）
+ * @param {number} p.cunPerFen 1 分° = 幾寸（材等決定；柱礎的條文用絕對尺寸，所以需要它）
  * @returns {Array<object>} 構件清單，每個構件是一筆純資料
  */
 export function buildParts(p) {
   const H = p.columnHeight;
   const D = p.columnDiameter;
+  if (!(p.cunPerFen > 0)) {
+    throw new Error('buildParts 需要 p.cunPerFen（1 分° 是幾寸，由材等決定）');
+  }
+  const zc = zhuchuSize(D, p.cunPerFen);
 
   // ---- 各構件的高度位置（由下往上疊）----
-  const baseH = Math.round(D * 0.5);   // 柱礎高（簡化）
-  const yCol = baseH;                  // 柱腳
+  const yCol = zc.fupenH;              // 柱腳 = 盆唇頂（礎石頂面在地面 y = 0）
   const yLuDou = yCol + H;             // 櫨枓底 = 柱頭
   const yGong = yLuDou + 8 + 4;        // 栱底 = 櫨枓的 欹8 + 平4（栱卡在耳的槽口裡）
   const yOnNiDao = yGong + 15;         // 泥道栱頂（單材 15）
@@ -99,9 +172,12 @@ export function buildParts(p) {
     {
       id: 'zhuchu', name: '柱礎', type: '基礎', material: '石',
       color: [0.62, 0.62, 0.6],
-      mesh: frustum(2 * D, 2 * D, 1.6 * D, 1.6 * D, baseH),
+      mesh: zhuchuMesh(D, zc),
       position: [0, 0, 0], explode: [0, 0, 0],
-      note: '「方倍柱之徑」：柱礎寬約為柱徑的兩倍。這裡簡化成四角台。',
+      note: `「其方倍柱之徑」：方 ${zc.fang} 分°（${zc.fangChi.toFixed(2)} 尺）。`
+        + `厚 ${zc.houChi.toFixed(2)} 尺（${zc.houRule}），埋在地面下。`
+        + `覆盆高為方的十分之一（${+zc.fupenH.toFixed(1)} 分°），盆唇厚為覆盆高的十分之一。`
+        + '⚠ 礎石是否齊地、盆的寬度，條文未載，為暫定。',
     },
     {
       id: 'zhu', name: '柱', type: '柱', material: '木',

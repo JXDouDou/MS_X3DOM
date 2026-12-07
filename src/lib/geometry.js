@@ -87,7 +87,8 @@ export function lathe(profile, segments = 32) {
   addCap(0, false);
   addCap(profile.length - 1, true);
 
-  return { points, faces };
+  // smooth = true：告訴畫面層這個形狀要「平滑著色」（圓柱側面才不會一條一條的）
+  return { points, faces, smooth: true };
 }
 
 /** 平移：回傳新的網格，不改原本的 */
@@ -107,6 +108,20 @@ export function merge(...meshes) {
     points.push(...m.points);
     for (const f of m.faces) faces.push(f.map((i) => i + offset));
   }
+  return { points, faces };
+}
+
+/**
+ * 拆開共用頂點：每個面都拿到自己的一份頂點。
+ * 用途：x3dom 平滑著色時，會把「共用同一個頂點」的面的法向量平均起來。
+ * 方塊的角落頂點被三個面共用，平均後面上就會出現漸層。拆開之後，每個面都是平的。
+ */
+export function unweld(mesh) {
+  const points = [];
+  const faces = mesh.faces.map((f) => f.map((i) => {
+    points.push(mesh.points[i]);
+    return points.length - 1;
+  }));
   return { points, faces };
 }
 

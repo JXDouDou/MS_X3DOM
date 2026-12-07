@@ -1,0 +1,471 @@
+<!doctype html>
+<!--
+  梭柱收殺曲線：互動檢視 src/lib/bracket.js 的 columnProfile() 梭柱公式
+    r = R - (R - topR) * t * t
+  單一檔案、不需要安裝或建置：直接用瀏覽器開啟即可。
+  檔案結構：<style> 版面樣式 → HTML 版面 → <script> 計算與畫圖（model / drawB / drawA / drawC / chips / table / code）
+-->
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>梭柱收殺曲線</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* 版面：左邊大圖（上段剖面放大），右邊真實比例柱身與滑桿；下方是形狀函式、取樣表、程式碼 */
+:root {
+  --bg: #f6f3ec;        /* 沿用專案 style.css 的底色 */
+  --card: #ffffff;
+  --ink: #2b2620;
+  --sub: #7a7064;
+  --line: #e2dccf;
+  --grid: #eee8dc;
+  --accent: #9b2c1f;    /* 朱紅，和專案一致 */
+  --fill: rgba(155, 44, 31, 0.10);
+  --cmp: #4f6b7a;       /* 對照曲線 */
+  --ok: #3d7a4a;
+  --warn: #a5631a;
+  --font-body: "Noto Sans TC", "Microsoft JhengHei", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #1a1815; --card: #23201c; --ink: #ece6dc; --sub: #a49a8a; --line: #3a352e; --grid: #2d2924;
+    --accent: #e2735f; --fill: rgba(226, 115, 95, 0.14); --cmp: #8fb0c2; --ok: #7cc08a; --warn: #e0a35a;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #1a1815; --card: #23201c; --ink: #ece6dc; --sub: #a49a8a; --line: #3a352e; --grid: #2d2924;
+  --accent: #e2735f; --fill: rgba(226, 115, 95, 0.14); --cmp: #8fb0c2; --ok: #7cc08a; --warn: #e0a35a;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: 15px;
+  line-height: 1.6;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+  padding-block: 28px 48px;
+}
+.wrap { max-width: 1100px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+
+header h1 { font-size: 1.6rem; margin: 0 0 4px; text-wrap: balance; letter-spacing: 0.02em; }
+header p { margin: 0; color: var(--sub); max-width: 68ch; }
+code, .mono { font-family: var(--font-mono); font-size: 0.9em; }
+header code { background: var(--card); border: 1px solid var(--line); padding: 1px 6px; border-radius: 5px; color: var(--ink); }
+
+.panel {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 16px;
+  min-width: 0;
+}
+.panel h2 { font-size: 0.95rem; margin: 0 0 2px; }
+.panel .cap { color: var(--sub); font-size: 0.82rem; margin: 0 0 10px; }
+
+.top { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 20px; align-items: start; }
+.side { display: flex; flex-direction: column; gap: 20px; }
+.bottom { display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 20px; align-items: start; }
+
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { font-family: var(--font-mono); font-size: 11px; fill: var(--sub); }
+svg .lbl { font-family: var(--font-body); font-size: 12px; fill: var(--ink); }
+svg .lbl-acc { font-family: var(--font-body); font-size: 12px; fill: var(--accent); font-weight: 500; }
+svg .lbl-cmp { font-family: var(--font-body); font-size: 12px; fill: var(--cmp); }
+
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 0.82rem; color: var(--sub); margin-top: 8px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.sw { width: 18px; height: 0; border-top: 2px solid; display: inline-block; }
+
+.ctrl { display: flex; flex-direction: column; gap: 14px; }
+.ctrl label { display: flex; flex-direction: column; gap: 4px; font-size: 0.88rem; }
+.ctrl .row { display: flex; justify-content: space-between; gap: 8px; }
+.ctrl b { font-family: var(--font-mono); font-weight: 500; color: var(--accent); }
+.ctrl input[type="range"] { width: 100%; accent-color: var(--accent); }
+.ctrl input:focus-visible, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.ctrl .hint { font-size: 0.78rem; color: var(--sub); }
+.btns { display: flex; gap: 8px; flex-wrap: wrap; }
+button {
+  font: inherit; font-size: 0.82rem; padding: 5px 10px; border-radius: 6px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--bg); color: var(--ink);
+}
+button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+
+.chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip {
+  display: inline-flex; align-items: baseline; gap: 6px;
+  font-size: 0.82rem; padding: 4px 10px; border-radius: 99px;
+  background: var(--bg); border: 1px solid var(--line);
+}
+.chip .mono { color: var(--ink); }
+.chip.ok { border-color: var(--ok); color: var(--ok); }
+.chip.warn { border-color: var(--warn); color: var(--warn); }
+
+.tablewrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 0.85rem; font-variant-numeric: tabular-nums; }
+th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--sub); font-weight: 400; }
+td { font-family: var(--font-mono); }
+th:first-child, td:first-child { text-align: left; }
+td.bar { width: 40%; text-align: left; }
+td.bar i { display: inline-block; height: 8px; background: var(--accent); border-radius: 2px; opacity: 0.75; vertical-align: middle; }
+
+pre {
+  margin: 0; padding: 12px 14px; border-radius: 8px; overflow-x: auto;
+  background: var(--bg); border: 1px solid var(--line);
+  font-family: var(--font-mono); font-size: 0.82rem; line-height: 1.6;
+}
+pre .c { color: var(--sub); }
+pre .v { color: var(--accent); font-weight: 500; }
+.tools { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; }
+.tools > div { min-width: 0; }
+.tools h3 { font-size: 0.9rem; margin: 0 0 6px; }
+.tools p { margin: 0 0 8px; font-size: 0.85rem; color: var(--sub); }
+
+@media (max-width: 860px) {
+  .top, .bottom, .tools { grid-template-columns: minmax(0, 1fr); }
+}
+</style>
+</head>
+<body>
+
+<div class="wrap">
+  <header>
+    <h1>梭柱收殺曲線</h1>
+    <p>把 <code>bracket.js</code> 裡 <code>r = R - (R - topR) * t * t</code> 畫出來。拖動右邊的滑桿，看柱徑、柱高、指數和取樣段數怎麼改變柱身上段的形狀。單位都是分°。</p>
+  </header>
+
+  <div class="top">
+    <section class="panel">
+      <h2>上段剖面放大</h2>
+      <p class="cap">橫軸是半徑、縱軸是高度，和柱子站立的方向一致。陰影是柱身的右半邊。橫向被放大了，所以收分看起來比實際明顯。</p>
+      <svg id="chartB" viewBox="0 0 600 440" role="img" aria-label="柱身上段半徑隨高度變化的曲線"></svg>
+      <div class="legend">
+        <span><i class="sw" style="border-color:var(--accent)"></i>目前曲線 t<sup id="lgN">2</sup></span>
+        <span><i class="sw" style="border-color:var(--accent);border-top-style:dashed"></i>lathe 實際用的折線（取樣點）</span>
+        <span><i class="sw" style="border-color:var(--cmp);border-top-style:dotted"></i>直線收（n = 1）對照</span>
+        <span><i class="sw" style="border-color:var(--sub)"></i>接縫處的切線</span>
+      </div>
+    </section>
+
+    <div class="side">
+      <section class="panel">
+        <h2>參數</h2>
+        <p class="cap">預設值和實驗室頁面相同。</p>
+        <div class="ctrl">
+          <label for="inD">
+            <span class="row"><span>柱徑 D</span><b id="vD"></b></span>
+            <input type="range" id="inD" min="30" max="45" step="1" value="42">
+          </label>
+          <label for="inH">
+            <span class="row"><span>柱高 H</span><b id="vH"></b></span>
+            <input type="range" id="inH" min="150" max="600" step="5" value="300">
+          </label>
+          <label for="inN">
+            <span class="row"><span>指數 n（程式裡是 2）</span><b id="vN"></b></span>
+            <input type="range" id="inN" min="1" max="4" step="0.1" value="2">
+          </label>
+          <label for="inS">
+            <span class="row"><span>取樣段數 steps（程式裡是 8）</span><b id="vS"></b></span>
+            <input type="range" id="inS" min="2" max="16" step="1" value="8">
+          </label>
+          <div class="btns">
+            <button id="btnReset" type="button">回到程式目前的設定</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <h2>判讀</h2>
+        <div class="chips" id="chips"></div>
+      </section>
+    </div>
+  </div>
+
+  <div class="bottom">
+    <div class="side">
+      <section class="panel">
+        <h2>真實比例柱身</h2>
+        <p class="cap">不放大時的樣子。上 1/3 是收殺段。</p>
+        <svg id="chartA" viewBox="0 0 280 380" role="img" aria-label="真實比例的柱身輪廓"></svg>
+      </section>
+      <section class="panel">
+        <h2>形狀函式 f(t) = t<sup>n</sup></h2>
+        <p class="cap">t 從 0（接縫）到 1（柱頭）。收掉的量 = (R − topR) × f(t)。</p>
+        <svg id="chartC" viewBox="0 0 300 250" role="img" aria-label="t 的 n 次方曲線比較"></svg>
+      </section>
+    </div>
+
+    <div class="side">
+      <section class="panel">
+        <h2>取樣點：lathe() 實際拿到的剖面</h2>
+        <p class="cap">每一列就是 <code>columnProfile()</code> 迴圈裡的一次。Δr 是比上一列多收了多少，條長代表 Δr 大小。</p>
+        <div class="tablewrap"><table id="tbl"></table></div>
+      </section>
+
+      <section class="panel">
+        <h2>代入目前數值的程式碼</h2>
+        <pre id="code"></pre>
+      </section>
+
+      <section class="panel">
+        <h2>在其他工具裡驗證</h2>
+        <div class="tools">
+          <div>
+            <h3>Desmos（線上繪圖）</h3>
+            <p>到 desmos.com/calculator 貼上這行。寫成 x = f(y) 可以讓圖和柱子一樣直立，大括號是定義域。</p>
+            <pre id="desmos"></pre>
+          </div>
+          <div>
+            <h3>Python + matplotlib</h3>
+            <p>需要先 <code>pip install numpy matplotlib</code>。</p>
+<pre>import numpy as np
+import matplotlib.pyplot as plt
+
+H, D = 300, 42
+R, topR = D / 2, min(D / 2, 16)
+t = np.linspace(0, 1, 200)
+y = 2 * H / 3 + H / 3 * t
+for n in (1, 2, 3):
+    plt.plot(R - (R - topR) * t**n, y, label=f"t^{n}")
+k = np.arange(9) / 8
+plt.plot(R - (R - topR) * k**2,
+         2 * H / 3 + H / 3 * k, "o", label="samples")
+plt.plot([R, R], [H / 2, 2 * H / 3], "k-")
+plt.legend(); plt.grid(alpha=0.3); plt.show()</pre>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const DEFAULTS = { D: 42, H: 300, n: 2, steps: 8 };
+  const S = { ...DEFAULTS };
+  const fmt = (v, d = 2) => (+v.toFixed(d)).toString();
+
+  // 和 bracket.js 的 columnProfile() 同一套算法，只是把指數 2 換成 n
+  function model() {
+    const R = S.D / 2;
+    const topR = Math.min(R, 32 / 2);
+    const y0 = (2 * S.H) / 3;
+    const L = S.H / 3;
+    const f = (t) => R - (R - topR) * Math.pow(t, S.n);
+    const samples = [];
+    for (let k = 0; k <= S.steps; k++) {
+      const t = k / S.steps;
+      samples.push({ k, t, y: y0 + L * t, r: f(t) });
+    }
+    return { R, topR, y0, L, f, samples };
+  }
+
+  function niceStep(span, count) {
+    const raw = span / count;
+    const p = Math.pow(10, Math.floor(Math.log10(raw)));
+    const m = raw / p;
+    return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p;
+  }
+
+  // ---------- 圖 B：上段剖面放大 ----------
+  function drawB(m) {
+    const W = 600, Hh = 440, ml = 58, mr = 24, mt = 18, mb = 46;
+    const pw = W - ml - mr, ph = Hh - mt - mb;
+    let rLo = Math.floor(m.topR - 0.6), rHi = Math.ceil(m.R + 0.6);
+    if (rHi - rLo < 3) { rLo = Math.floor(m.R) - 2; rHi = Math.ceil(m.R) + 1; }
+    const yLo = m.y0 - m.L / 3, yHi = S.H;
+    const X = (r) => ml + ((r - rLo) / (rHi - rLo)) * pw;
+    const Y = (y) => mt + (1 - (y - yLo) / (yHi - yLo)) * ph;
+    let s = '';
+
+    // 格線與刻度
+    const xs = niceStep(rHi - rLo, 7);
+    for (let r = Math.ceil(rLo / xs) * xs; r <= rHi + 1e-9; r += xs) {
+      s += `<line x1="${X(r)}" y1="${mt}" x2="${X(r)}" y2="${mt + ph}" stroke="var(--grid)"/>`;
+      s += `<text x="${X(r)}" y="${mt + ph + 16}" text-anchor="middle">${fmt(r, 1)}</text>`;
+    }
+    const ys = niceStep(yHi - yLo, 6);
+    for (let y = Math.ceil(yLo / ys) * ys; y <= yHi + 1e-9; y += ys) {
+      s += `<line x1="${ml}" y1="${Y(y)}" x2="${ml + pw}" y2="${Y(y)}" stroke="var(--grid)"/>`;
+      s += `<text x="${ml - 8}" y="${Y(y) + 4}" text-anchor="end">${fmt(y, 1)}</text>`;
+    }
+    s += `<rect x="${ml}" y="${mt}" width="${pw}" height="${ph}" fill="none" stroke="var(--line)"/>`;
+    s += `<text class="lbl" x="${ml + pw / 2}" y="${Hh - 6}" text-anchor="middle">半徑 r（分°）</text>`;
+    s += `<text class="lbl" transform="translate(14 ${mt + ph / 2}) rotate(-90)" text-anchor="middle">高度 y（分°）</text>`;
+
+    // 連續曲線（細分 80 段）
+    const dense = [];
+    for (let i = 0; i <= 80; i++) { const t = i / 80; dense.push([m.f(t), m.y0 + m.L * t]); }
+    const curve = dense.map(([r, y]) => `${X(r)},${Y(y)}`).join(' ');
+
+    // 柱身陰影：從左邊界到外輪廓
+    s += `<polygon fill="var(--fill)" points="${X(rLo)},${Y(yLo)} ${X(m.R)},${Y(yLo)} ${X(m.R)},${Y(m.y0)} ${curve} ${X(rLo)},${Y(yHi)}"/>`;
+
+    // 接縫高度的水平虛線
+    s += `<line x1="${ml}" y1="${Y(m.y0)}" x2="${ml + pw}" y2="${Y(m.y0)}" stroke="var(--sub)" stroke-dasharray="2 4"/>`;
+    s += `<text class="lbl" x="${ml + 6}" y="${Y(m.y0) - 6}">接縫 y = 2H/3 = ${fmt(m.y0, 1)}</text>`;
+
+    // 直線收對照
+    s += `<line x1="${X(m.R)}" y1="${Y(m.y0)}" x2="${X(m.topR)}" y2="${Y(yHi)}" stroke="var(--cmp)" stroke-width="1.5" stroke-dasharray="1.5 4" stroke-linecap="round"/>`;
+
+    // 接縫處切線：斜率 dr/dy = -(R-topR)·n·t^(n-1)/L，t=0 時 n>1 為 0
+    const slope0 = S.n > 1 ? 0 : -(m.R - m.topR) / m.L;
+    const dy = m.L * 0.4;
+    s += `<line x1="${X(m.R)}" y1="${Y(m.y0 - dy * 0.5)}" x2="${X(m.R + slope0 * dy)}" y2="${Y(m.y0 + dy)}" stroke="var(--sub)" stroke-width="1"/>`;
+
+    // 下方直段 + 曲線
+    s += `<line x1="${X(m.R)}" y1="${Y(yLo)}" x2="${X(m.R)}" y2="${Y(m.y0)}" stroke="var(--accent)" stroke-width="2.5"/>`;
+    s += `<polyline fill="none" stroke="var(--accent)" stroke-width="2.5" stroke-linejoin="round" points="${curve}"/>`;
+
+    // lathe 用的折線與取樣點
+    const poly = m.samples.map((p) => `${X(p.r)},${Y(p.y)}`).join(' ');
+    s += `<polyline fill="none" stroke="var(--accent)" stroke-width="1.2" stroke-dasharray="4 3" opacity="0.8" points="${poly}"/>`;
+    for (const p of m.samples) {
+      s += `<circle cx="${X(p.r)}" cy="${Y(p.y)}" r="3.6" fill="var(--card)" stroke="var(--accent)" stroke-width="1.6"/>`;
+    }
+
+    // 標註
+    s += `<text class="lbl-acc" x="${X(m.topR) - 8}" y="${Y(yHi) + 16}" text-anchor="end">柱頭 r = ${fmt(m.topR)}</text>`;
+    s += `<text class="lbl-acc" x="${X(m.R) - 8}" y="${Y(yLo) - 8}" text-anchor="end">柱腳 R = ${fmt(m.R)}</text>`;
+    const mid = Math.round(S.steps * 0.45) / S.steps;
+    s += `<text class="lbl-cmp" x="${X(m.R - (m.R - m.topR) * mid) - 10}" y="${Y(m.y0 + m.L * mid) + 4}" text-anchor="end">直線收</text>`;
+    $('chartB').innerHTML = s;
+  }
+
+  // ---------- 圖 A：真實比例柱身 ----------
+  function drawA(m) {
+    const W = 280, Hh = 380, top = 14, bottom = 22;
+    const k = (Hh - top - bottom) / 600;      // 固定比例：600 分° 高，柱高變化看得出來
+    const cx = W / 2;
+    const Y = (y) => Hh - bottom - y * k;
+    const prof = [[m.R, 0], [m.R, m.y0], ...m.samples.slice(1).map((p) => [p.r, p.y])];
+    const right = prof.map(([r, y]) => `${cx + r * k},${Y(y)}`);
+    const left = prof.slice().reverse().map(([r, y]) => `${cx - r * k},${Y(y)}`);
+    let s = '';
+    s += `<rect x="${cx - 80}" y="${Y(S.H)}" width="160" height="${(S.H - m.y0) * k}" fill="var(--fill)"/>`;
+    s += `<line x1="16" y1="${Y(0)}" x2="${W - 16}" y2="${Y(0)}" stroke="var(--line)"/>`;
+    s += `<polygon points="${right.join(' ')} ${left.join(' ')}" fill="var(--accent)" opacity="0.85"/>`;
+    s += `<line x1="${cx - 80}" y1="${Y(m.y0)}" x2="${cx + 80}" y2="${Y(m.y0)}" stroke="var(--sub)" stroke-dasharray="2 4"/>`;
+    s += `<text x="${cx + 84}" y="${Y(m.y0) + 4}">2H/3</text>`;
+    s += `<text x="${cx + 84}" y="${Y(S.H) + 4}">H = ${S.H}</text>`;
+    s += `<text x="${cx + 84}" y="${Y(0) - 4}">0</text>`;
+    s += `<text x="${cx}" y="${Hh - 4}" text-anchor="middle">柱腳直徑 ${fmt(m.R * 2)}・柱頭直徑 ${fmt(m.topR * 2)}</text>`;
+    $('chartA').innerHTML = s;
+  }
+
+  // ---------- 圖 C：f(t) = t^n ----------
+  function drawC() {
+    const W = 300, Hh = 250, ml = 34, mr = 12, mt = 10, mb = 30;
+    const pw = W - ml - mr, ph = Hh - mt - mb;
+    const X = (t) => ml + t * pw, Y = (v) => mt + (1 - v) * ph;
+    let s = '';
+    for (const v of [0, 0.25, 0.5, 0.75, 1]) {
+      s += `<line x1="${ml}" y1="${Y(v)}" x2="${ml + pw}" y2="${Y(v)}" stroke="var(--grid)"/>`;
+      s += `<text x="${ml - 6}" y="${Y(v) + 4}" text-anchor="end">${v}</text>`;
+      s += `<text x="${X(v)}" y="${mt + ph + 16}" text-anchor="middle">${v}</text>`;
+    }
+    s += `<rect x="${ml}" y="${mt}" width="${pw}" height="${ph}" fill="none" stroke="var(--line)"/>`;
+    const path = (n) => { const a = []; for (let i = 0; i <= 60; i++) { const t = i / 60; a.push(`${X(t)},${Y(Math.pow(t, n))}`); } return a.join(' '); };
+    for (const n of [1, 2, 3]) {
+      s += `<polyline fill="none" stroke="var(--cmp)" stroke-width="1" opacity="0.55" points="${path(n)}"/>`;
+    }
+    s += `<text class="lbl-cmp" x="${X(0.52)}" y="${Y(0.52) - 6}">t</text>`;
+    s += `<text class="lbl-cmp" x="${X(0.72)}" y="${Y(0.5184) + 14}">t²</text>`;
+    s += `<text class="lbl-cmp" x="${X(0.86)}" y="${Y(0.636) + 18}">t³</text>`;
+    s += `<polyline fill="none" stroke="var(--accent)" stroke-width="2.5" points="${path(S.n)}"/>`;
+    s += `<text class="lbl-acc" x="${X(0.06)}" y="${Y(0.9)}">n = ${fmt(S.n, 1)}</text>`;
+    $('chartC').innerHTML = s;
+  }
+
+  // ---------- 判讀 ----------
+  function chips(m) {
+    const out = [];
+    const drop = m.R - m.topR;
+    if (drop <= 0) {
+      out.push(`<span class="chip warn">柱徑 ≤ 32，柱頭不收：梭柱退化成直柱</span>`);
+    } else {
+      out.push(`<span class="chip">總共收 <span class="mono">${fmt(drop)}</span> 分°（半徑）</span>`);
+      if (S.n > 1) {
+        out.push(`<span class="chip ok">接縫斜率 0：和下方直段相切，沒有折角</span>`);
+      } else {
+        const deg = Math.atan(drop / m.L) * 180 / Math.PI;
+        out.push(`<span class="chip warn">接縫有折角 <span class="mono">${fmt(deg, 2)}°</span></span>`);
+      }
+      const slopeTop = drop * S.n / m.L;
+      const degTop = Math.atan(slopeTop) * 180 / Math.PI;
+      out.push(`<span class="chip">柱頭處傾斜 <span class="mono">${fmt(degTop, 2)}°</span></span>`);
+      // 折線和真曲線的最大誤差
+      let err = 0;
+      for (let i = 0; i < S.steps; i++) {
+        const a = m.samples[i], b = m.samples[i + 1];
+        for (let j = 1; j < 10; j++) {
+          const u = j / 10, t = a.t + (b.t - a.t) * u;
+          err = Math.max(err, Math.abs(m.f(t) - (a.r + (b.r - a.r) * u)));
+        }
+      }
+      out.push(`<span class="chip">折線最大誤差 <span class="mono">${fmt(err, 3)}</span> 分°</span>`);
+    }
+    if (S.n === 2 && S.steps === 8) out.push(`<span class="chip ok">與 bracket.js 目前設定相同</span>`);
+    $('chips').innerHTML = out.join('');
+  }
+
+  function table(m) {
+    const drops = m.samples.map((p, i) => (i === 0 ? 0 : m.samples[i - 1].r - p.r));
+    const maxDrop = Math.max(...drops, 1e-9);
+    let s = '<tr><th>k</th><th>t = k/steps</th><th>y</th><th>r</th><th>Δr</th><th>Δr 大小</th></tr>';
+    s += `<tr><td>直段</td><td>–</td><td>0 → ${fmt(m.y0, 1)}</td><td>${fmt(m.R)}</td><td>–</td><td class="bar"></td></tr>`;
+    m.samples.forEach((p, i) => {
+      if (i === 0) return;
+      s += `<tr><td>${p.k}</td><td>${fmt(p.t, 3)}</td><td>${fmt(p.y, 1)}</td><td>${fmt(p.r)}</td><td>${fmt(drops[i], 2)}</td>`;
+      s += `<td class="bar"><i style="width:${(drops[i] / maxDrop) * 100}%"></i></td></tr>`;
+    });
+    $('tbl').innerHTML = s;
+  }
+
+  function code(m) {
+    const v = (x) => `<span class="v">${x}</span>`;
+    const nTxt = S.n === 2 ? 't * t' : `t ** ${fmt(S.n, 1)}`;
+    $('code').innerHTML =
+`<span class="c">// R = D / 2 = ${fmt(m.R)}，topR = min(R, 16) = ${fmt(m.topR)}</span>
+const steps = ${v(S.steps)};
+for (let k = 1; k &lt;= steps; k++) {
+  const t = k / steps;
+  const y = ${v(fmt(m.y0, 2))} + ${v(fmt(m.L, 2))} * t;   <span class="c">// (2H/3) + (H/3)·t</span>
+  const r = ${v(fmt(m.R))} - ${v(fmt(m.R - m.topR))} * ${nTxt};   <span class="c">// R − (R − topR)·t${S.n === 2 ? '²' : '^n'}</span>
+  profile.push([r, y]);
+}`;
+    $('desmos').textContent =
+      `x = ${fmt(m.R)} - ${fmt(m.R - m.topR)}((y - ${fmt(m.y0, 2)}) / ${fmt(m.L, 2)})^${fmt(S.n, 1)} \\{${fmt(m.y0, 2)} < y < ${S.H}\\}`;
+  }
+
+  function render() {
+    $('vD').textContent = `${S.D}（R = ${fmt(S.D / 2)}）`;
+    $('vH').textContent = S.H;
+    $('vN').textContent = fmt(S.n, 1);
+    $('vS').textContent = S.steps;
+    $('lgN').textContent = fmt(S.n, 1);
+    const m = model();
+    drawB(m); drawA(m); drawC(); chips(m); table(m); code(m);
+  }
+
+  const bind = (id, key) => $(id).addEventListener('input', (e) => { S[key] = Number(e.target.value); render(); });
+  bind('inD', 'D'); bind('inH', 'H'); bind('inN', 'n'); bind('inS', 'steps');
+  $('btnReset').addEventListener('click', () => {
+    Object.assign(S, DEFAULTS);
+    $('inD').value = S.D; $('inH').value = S.H; $('inN').value = S.n; $('inS').value = S.steps;
+    render();
+  });
+  render();
+})();
+</script>
+</body>
+</html>
