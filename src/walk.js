@@ -42,7 +42,8 @@ const scene = createScene({
 const walker = createWalker({ viewpoint: $('cam'), surface: $('viewport') });
 
 function regenerate() {
-  hall = buildHall(state);
+  // cunPerFen：1 分° 是幾寸。柱礎的條文用絕對尺寸（尺），規則層需要知道材等
+  hall = buildHall({ ...state, cunPerFen: cai().guangCun / 15 });
   parts = hall.parts;
   scene.setParts(parts);
   scene.setScale(mPerFen());
@@ -72,7 +73,7 @@ function viewpoints() {
   const s = mPerFen();
   const W = state.baysX * state.bay * s, D = state.baysZ * state.bay * s;
   const H = state.columnHeight * s;
-  const colTop = (Math.round(state.columnDiameter * 0.5) + state.columnHeight) * s; // 柱頭高度
+  const colTop = hall.colTop * s; // 柱頭高度（由 hall.js 依規則算好）
   return {
     正面: look([0, 1.6, D / 2 + Math.max(6, W * 0.9)], [0, H * 0.6, 0]),
     殿內: look([0, 1.6, D / 2 - 0.8], [0, colTop, -D / 2]),

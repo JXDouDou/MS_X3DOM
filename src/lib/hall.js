@@ -91,5 +91,6 @@ export function buildHall(p) {
 
   // 台基、闌額、屋頂也算好包圍盒尺寸（屬性面板要用）
   for (const part of parts) part.size ??= bboxSize(part.mesh);
-  return { parts, floorY: 0, size: [W + 2 * margin, D + 2 * margin] };
+  // colTop 也回傳出去：walk.js 算視點要用，就不必自己再推一次柱礎＋柱高（避免同一條規則寫兩份）
+  return { parts, floorY: 0, colTop, size: [W + 2 * margin, D + 2 * margin] };
 }

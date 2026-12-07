@@ -39,7 +39,8 @@ const scene = createScene({
 
 // ---- 重新產生：參數一變就跑一次 ----
 function regenerate() {
-  parts = buildParts(state);
+  // cunPerFen：1 分° 是幾寸。柱礎的條文用絕對尺寸（尺），規則層需要知道材等
+  parts = buildParts({ ...state, cunPerFen: cai().guangCun / 15 });
   scene.setParts(parts);
   scene.setScale(cmPerFen() / 100); // 公分 → 公尺
   updateLabels();

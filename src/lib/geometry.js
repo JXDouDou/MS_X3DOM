@@ -111,6 +111,20 @@ export function merge(...meshes) {
   return { points, faces };
 }
 
+/**
+ * 拆開共用頂點：每個面都拿到自己的一份頂點。
+ * 用途：x3dom 平滑著色時，會把「共用同一個頂點」的面的法向量平均起來。
+ * 方塊的角落頂點被三個面共用，平均後面上就會出現漸層。拆開之後，每個面都是平的。
+ */
+export function unweld(mesh) {
+  const points = [];
+  const faces = mesh.faces.map((f) => f.map((i) => {
+    points.push(mesh.points[i]);
+    return points.length - 1;
+  }));
+  return { points, faces };
+}
+
 /** 網格的包圍盒尺寸 [X 長, Y 高, Z 寬] */
 export function bboxSize(mesh) {
   const min = [Infinity, Infinity, Infinity];
