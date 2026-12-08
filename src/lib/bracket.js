@@ -49,7 +49,7 @@ function dou({ len, wid, qi, ping, er, inset, slot }) {
  * 柱身剖面（[半徑, 高度] 清單），交給 lathe() 轉成柱子。
  * @param {'straight'|'suo'} shape straight = 直柱加收分；suo = 梭柱
  */
-function columnProfile({ H, D, shape, taper }) {
+export function columnProfile({ H, D, shape, taper }) {
   const R = D / 2;
   if (shape === 'straight') {
     // 直柱：柱頭直徑 = 柱腳直徑 ×（1 - 收分）
@@ -116,7 +116,7 @@ export function zhuchuSize(D, cunPerFen) {
  *   2. 覆盆高「包含」盆唇。
  *   3. 盆底、盆唇的寬度（見下面 r0、r1）。
  */
-function zhuchuMesh(D, z) {
+export function zhuchuMesh(D, z) {
   // 礎石：邊長 = 方，厚 = hou，往下移，讓頂面剛好在 y = 0
   // unweld：每個面用自己的頂點，整塊設成平滑著色時，方塊的面才不會被抹出漸層
   const block = unweld(translate(box(z.fang, z.hou, z.fang), [0, -z.hou, 0]));
