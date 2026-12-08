@@ -207,7 +207,9 @@ function faceNormal(ps) {
  *
  * UV（貼圖座標）：
  *   前面（+Z）：u = (x - 最左) / 寬，v = (y - 最下) / 高 → 圖片「照輪廓的座標」貼上去
- *   後面（-Z）：u 左右反過來，從後面看圖才不會變成鏡像
+ *   後面（-Z）：和前面用同一組 UV —— 圖片貼在「同一個幾何位置」上。
+ *              從後面看，圖會左右相反（像從背面看透明玻璃上的字），
+ *              但沿輪廓畫的疊暈、緣道會剛好貼齊形狀；若反過來貼，不對稱的形狀（例如昂）會對不上。
  *   側面一圈 ：u = 沿輪廓走過的長度 / 周長，v = 0（後）～ 1（前）
  *              或用 opts.sideUV 指定一個點，例如 [0.5, 0]：側面全部取圖上那一點的顏色
  *              （側面很窄，常常只要一個顏色，例如最外圈疊暈的顏色）
@@ -243,14 +245,13 @@ export function extrude(outline, depth, opts = {}) {
 
   // 3) 前面、後面：切成三角形
   const tris = triangulate(pts);
-  //    前面的 UV（編號 0～n-1）、後面的 UV（編號 n～2n-1）
+  //    前面的 UV（編號 0～n-1）；後面和前面一樣，所以後面直接沿用這些編號
   for (const [x, y] of pts) uvs.push([(x - minX) / w, (y - minY) / h]);
-  for (const [x, y] of pts) uvs.push([(maxX - x) / w, (y - minY) / h]);
   for (const [a, b, c] of tris) {
     faces.push([a, b, c]);                 // 前面：逆時針 → 法向量朝 +Z
     uvFaces.push([a, b, c]);
     faces.push([n + c, n + b, n + a]);     // 後面：順序反過來 → 法向量朝 -Z
-    uvFaces.push([n + c, n + b, n + a]);
+    uvFaces.push([c, b, a]);               // UV 用前面同一點的編號（貼在同一個位置）
   }
 
   // 4) 側面：每一條邊一個四邊形 [前 i, 後 i, 後 i+1, 前 i+1]（這個順序法向量朝外）
@@ -262,6 +263,7 @@ export function extrude(outline, depth, opts = {}) {
   }
   const perimeter = along[n] || 1;
   const sideStart = uvs.length;
+  const sideFaceStart = faces.length; // 記下側面從第幾個面開始，之後 withSideUV() 要用
   if (opts.sideUV) uvs.push(opts.sideUV);  // 只要一個 UV，所有側面的角都用它
   else for (let i = 0; i <= n; i++) uvs.push([along[i] / perimeter, 0], [along[i] / perimeter, 1]);
   for (let i = 0; i < n; i++) {
@@ -272,7 +274,25 @@ export function extrude(outline, depth, opts = {}) {
     uvFaces.push([front, back, back + 2, front + 2]);    // 第 i+1 個位置 = 往後挪 2
   }
 
-  return { points, faces, uvs, uvFaces, uvSize: [w, h], outline: pts };
+  // sideFaces = [第一個側面, 最後一個側面 + 1]：哪些面是側面（前後面以外的那一圈）
+  return { points, faces, uvs, uvFaces, uvSize: [w, h], outline: pts, sideFaces: [sideFaceStart, faces.length] };
+}
+
+/**
+ * 事後指定 extrude 形狀的側面顏色：側面全部改用貼圖上的某一點 uv。
+ * 為什麼要「事後」？形狀（bracket.js）先做好，彩畫（caihua.js）是之後才決定的；
+ * 側面該用哪個顏色，要等知道疊暈的色帶才算得出來。
+ * 例：withSideUV(栱, [0.5, 0.1]) → 栱的底面、卷殺面、頂面都取圖上 (0.5, 0.1) 那一點的顏色
+ * @param {object} mesh extrude() 產生的網格（要有 sideFaces；rotate、translate 後仍然保留）
+ * @param {[number, number]} uv
+ */
+export function withSideUV(mesh, uv) {
+  if (!mesh.sideFaces) return mesh;
+  const [start, end] = mesh.sideFaces;
+  const uvs = [...mesh.uvs, uv];
+  const k = uvs.length - 1;
+  const uvFaces = mesh.uvFaces.map((f, i) => (i >= start && i < end ? f.map(() => k) : f));
+  return { ...mesh, uvs, uvFaces };
 }
 
 /** 2D 多邊形的「有號面積」：正 = 逆時針，負 = 順時針 */

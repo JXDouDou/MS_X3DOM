@@ -44,18 +44,20 @@ function zhiProfile(z) {
 
 /**
  * 柱身上的彩畫分區（高度，從柱腳往上量，分°）。
- * 依吳梅《營造法式》彩畫示意圖目測的比例（⚠ 不是條文，之後可以換成條文或老師給的數字）：
- *   柱脚：一段約 0.5 倍柱徑高的色帶，上緣有一道白緣道
- *   柱頭：頂端往下約 0.25 倍柱徑處有一道白緣道
- *   白緣道寬 2 分°（固定寬度，不跟柱高一起拉長）
- * @returns {{footTop:number, headBottom:number, line:number, H:number}}
+ * 依《營造法式》卷十四〈丹粉刷飾屋舍〉：「柱頭刷丹（柱腳同），長隨額之廣，上下並解粉線。」
+ *   → 柱頭、柱脚的長度 = 闌額的廣。闌額「廣加材一倍」= 30 分°。
+ *   這個長度和柱高、柱徑都無關，柱子拉高時只有中間的柱身變長。
+ * @param {number} H 柱高
+ * @param {number} [eGuang=30] 額廣（分°）
+ * @returns {{footTop:number, headBottom:number, line:number, H:number, eGuang:number}}
  */
-export function columnZones(H, D) {
+export function columnZones(H, D, eGuang = 30) {
   return {
     H,
-    footTop: 0.5 * D,       // 柱脚色帶的頂
-    headBottom: H - 0.25 * D, // 柱頭白緣道的位置
-    line: 2,                // 白緣道寬
+    eGuang,
+    footTop: eGuang,         // 柱脚的頂
+    headBottom: H - eGuang,  // 柱頭的底
+    line: 1,                 // 粉線寬（⚠ 原文未載，暫定 1 分°）
   };
 }
 
@@ -110,7 +112,7 @@ export function buildColumnParts(p) {
       note: (p.columnShape === 'suo'
         ? '梭柱：上三分之一逐漸收小。'
         : '直柱：柱頭依收分比例縮小。')
-        + '彩畫分區：柱脚、柱身、柱頭（分區比例依吳梅示意圖目測，⚠ 非條文）。',
+        + '彩畫分區：柱頭、柱脚「長隨額之廣」（30 分°），中間是柱身。',
     },
   ];
 

@@ -120,12 +120,12 @@ function renderZones() {
   const zhi = part('zhi').size[1];
   const rows = [
     ['櫍', `厚 ${fenText(zhi)}`],
-    ['柱脚', `高 ${fenText(z.footTop)}（0.5 × 柱徑）`],
-    ['白緣道', `寬 ${fenText(z.line)}（固定）`],
-    ['柱身', `高 ${fenText(z.headBottom - z.line - z.footTop - z.line)}`],
-    ['白緣道', `寬 ${fenText(z.line)}（固定）`],
-    ['柱頭', `高 ${fenText(z.H - z.headBottom)}（0.25 × 柱徑）`],
+    ['柱脚', `高 ${fenText(z.footTop)}（長隨額之廣）`],
+    ['柱身', `高 ${fenText(z.headBottom - z.footTop)}（只有這段跟著柱高變）`],
+    ['柱頭', `高 ${fenText(z.H - z.headBottom)}（長隨額之廣）`],
+    ['粉線', `寬 ${fenText(z.line)}（⚠ 原文未載）`],
   ];
+
   $('zones').innerHTML = `<table>${rows.map(([k, v]) => `<tr><th>${k}</th><td>${v}</td></tr>`).join('')}</table>`;
 }
 
