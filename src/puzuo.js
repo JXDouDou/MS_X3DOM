@@ -9,7 +9,7 @@
 // =============================================================
 import caiData from './data/cai-deng.json';
 import { buildPuzuo } from './lib/puzuo.js';
-import { OUTLINE_STYLES, STYLES, paintOutline, paintColumn, solidTexture, hexToRgb } from './lib/caihua.js';
+import { OUTLINE_STYLES, STYLES, paintOutline, paintColumn, paintZhi, solidTexture, hexToRgb } from './lib/caihua.js';
 import { withSideUV } from './lib/geometry.js';
 import { createScene, gridMarkup, releaseTexture } from './lib/x3d-scene.js';
 
@@ -23,6 +23,9 @@ const SCHEMES = {
   sanYun:     { outline: 'sanYun',     column: 'lengjian', rafter: '#4f9a3a' },
   sanYunHong: { outline: 'sanYunHong', column: 'lengjian', rafter: '#4f9a3a' },
   danfen:     { outline: 'danfen',     column: 'danfen',   rafter: '#b4482a' },
+  // 碾玉裝「椽……身內碾玉或素綠」；五彩遍裝的椽身原文寫作華文或錦，這裡先上單色
+  nianyu:     { outline: 'nianyu',     column: 'nianyu',   rafter: '#4f9a3a' },
+  wucai:      { outline: 'wucai',      column: 'wucai',    rafter: '#4f78cc' },
   none:       { outline: 'none',       column: 'plain',    rafter: '#b08a5a' },
 };
 
@@ -40,6 +43,7 @@ let parts = [];
 let selectedId = null;
 const painted = new Map();  // 構件 id → { url, sideUV }（栱枓方額的尺寸固定，換配色時才重畫）
 let colTex = null;          // 柱身貼圖網址
+let zhiTex = null;          // 櫍的蓮華貼圖（有 lotus 的彩畫才有）
 let colToken = 0;
 
 const cai = () => caiData.levels.find((c) => c.id === state.caiId);
@@ -61,6 +65,13 @@ function regenerate() {
   const sch = scheme();
   const colStyle = STYLES[sch.column];
   for (const p of parts) {
+    if (p.shapes) {                           // 枓：前後、左右兩組面各一張貼圖
+      p.shapes = p.shapes.map((sh, k) => {
+        const r = painted.get(`${p.id}#${k}`);
+        return r ? { ...sh, texture: r.url, mesh: withSideUV(sh.mesh, r.sideUV) } : sh;
+      });
+      continue;
+    }
     const r = painted.get(p.id);
     if (r) {                                  // 有輪廓的構件：疊暈貼圖
       p.texture = r.url;
@@ -73,7 +84,8 @@ function regenerate() {
   part('zhu').color = hexToRgb(colStyle.column);
   part('zhu').texture = colTex;
   part('zhi').color = hexToRgb(colStyle.zhi);
-  if (colStyle.paint) part('zhi').texture = solidTexture(colStyle.zhi);
+  if (zhiTex) part('zhi').texture = zhiTex;                       // 疊暈蓮華
+  else if (colStyle.paint) part('zhi').texture = solidTexture(colStyle.zhi);
 
   scene.setParts(parts);
   scene.setScale(cmPerFen() / 100);
@@ -88,11 +100,18 @@ async function repaintOutlines() {
   // 飛子只有 8 分° 寬，畫疊暈會整根變成深色，先只上單色（和椽一樣）
   const targets = parts.filter((p) => p.type !== '飛子');
   const cunPerFen = cai().guangCun / 15;
-  const results = await Promise.all(targets.map(async (p) => [p.id, await paintOutline(p.mesh, styleId, {
+  const optsOf = (p) => ({
     kind: p.type === '額' || p.type === '方' ? 'liang' : 'dougong', // 樑額之類的緣道比枓栱寬
     isE: p.type === '額',                                           // 額：丹粉刷飾畫七朱八白
     cunPerFen,                                                      // 「不得過一寸」等絕對尺寸
-  })]));
+    // 五彩遍裝的間裝：栱昂耍頭與額用紅地（青棱），枓與方用青地（紅棱），讓相鄰構件顏色交錯
+    variant: p.type === '枓' || p.type === '方' ? 1 : 0,
+  });
+  // 要畫的「面」：一般構件一個；枓有兩組（前後、左右），用 id#0、id#1 分開記
+  const jobs = targets.flatMap((p) => (p.shapes
+    ? p.shapes.map((sh, k) => [`${p.id}#${k}`, sh.mesh, optsOf(p)])
+    : [[p.id, p.mesh, optsOf(p)]]));
+  const results = await Promise.all(jobs.map(async ([key, mesh, o]) => [key, await paintOutline(mesh, styleId, o)]));
   if (id !== state.scheme) return;
   painted.clear();
   for (const [pid, r] of results) if (r) painted.set(pid, r);
@@ -102,10 +121,14 @@ async function repaintOutlines() {
 /** 柱子的貼圖：柱高變了才重畫（和彩畫柱頁一樣） */
 async function repaintColumn() {
   const token = ++colToken;
-  const result = await paintColumn(part('zhu'), scheme().column);
+  const [result, lotus] = await Promise.all([
+    paintColumn(part('zhu'), scheme().column),
+    paintZhi(part('zhi'), scheme().column),   // 櫍的蓮華（同樣尺寸只畫一次，快取在 caihua.js）
+  ]);
   if (token !== colToken) { if (result) URL.revokeObjectURL(result.url); return; }
   const old = colTex;
   colTex = result?.url ?? null;
+  zhiTex = lotus;
   regenerate();
   if (old) setTimeout(() => releaseTexture($('x3d'), old), 500);
 }

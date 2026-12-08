@@ -80,8 +80,10 @@ export function createScene({ root, onPick, onHover }) {
   // 被選取的構件發光一點（emissiveColor = 自發光顏色）
   function applyHighlight() {
     for (const [id, el] of nodes) {
-      const mat = el.querySelector('material');
-      if (mat) mat.setAttribute('emissiveColor', id === selectedId ? '0.35 0.3 0.05' : '0 0 0');
+      // 一個構件可能有好幾個形狀（例如枓的前後面、左右面各一張貼圖），每個 material 都要亮
+      for (const mat of el.querySelectorAll('material')) {
+        mat.setAttribute('emissiveColor', id === selectedId ? '0.35 0.3 0.05' : '0 0 0');
+      }
     }
   }
 
@@ -108,7 +110,10 @@ export function createScene({ root, onPick, onHover }) {
         }
         // 形狀整個換掉：這就是「依參數重新產生幾何」，不是拉伸
         // part.texture 可有可無：有的話就貼圖
-        el.innerHTML = shapeMarkup(part.mesh, part.color, part.texture);
+        // part.shapes 可有可無：一個構件分成好幾個形狀、各自貼圖，例如 [{ mesh, texture }, …]
+        el.innerHTML = part.shapes
+          ? part.shapes.map((s) => shapeMarkup(s.mesh, s.color ?? part.color, s.texture)).join('')
+          : shapeMarkup(part.mesh, part.color, part.texture);
       }
       applyPositions();
       applyHighlight();

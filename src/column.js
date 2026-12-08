@@ -9,7 +9,7 @@
 // =============================================================
 import caiData from './data/cai-deng.json';
 import { buildColumnParts } from './lib/column.js';
-import { STYLES, paintColumn, hexToRgb, solidTexture } from './lib/caihua.js';
+import { STYLES, paintColumn, paintZhi, hexToRgb, solidTexture } from './lib/caihua.js';
 import { createScene, gridMarkup, releaseTexture } from './lib/x3d-scene.js';
 
 const $ = (id) => document.getElementById(id);
@@ -33,6 +33,7 @@ let texUrl = null;      // 柱身目前用的貼圖網址（null = 沒貼圖）
 let texResult = null;   // paintColumn 的結果（寬高、解析度），顯示用
 let texStale = false;   // true = 尺寸變了但貼圖還沒重畫（正在被拉伸）
 let paintToken = 0;     // 每次要求重畫就 +1；舊的要求畫完時發現號碼過期就丟掉
+let zhiTex = null;      // 櫍的蓮華貼圖（五彩、碾玉才有）
 
 // ---- 單位換算（和 lab.js 一樣）----
 const cai = () => caiData.levels.find((c) => c.id === state.caiId);
@@ -59,7 +60,8 @@ function regenerate(repaint) {
   part('zhi').color = hexToRgb(style.zhi);
   part('zhu').color = hexToRgb(style.column);
   // 有彩畫時，櫍也用（單色）貼圖上色，顏色深淺才會和柱身的貼圖一致
-  if (style.paint) part('zhi').texture = solidTexture(style.zhi);
+  if (zhiTex) part('zhi').texture = zhiTex;                    // 疊暈蓮華（五彩、碾玉）
+  else if (style.paint) part('zhi').texture = solidTexture(style.zhi);
   part('zhu').texture = texUrl; // 先沿用舊貼圖；UV 是 0～1，所以舊圖會被拉伸貼滿新形狀
   if (!repaint && texUrl) texStale = true;
 
@@ -76,7 +78,10 @@ const part = (id) => parts.find((p) => p.id === id);
 /** 依目前的柱子尺寸重畫貼圖（非同步：canvas 轉檔要一點時間） */
 async function repaintTexture() {
   const token = ++paintToken;
-  const result = await paintColumn(part('zhu'), state.style);
+  const [result, lotus] = await Promise.all([
+    paintColumn(part('zhu'), state.style),
+    paintZhi(part('zhi'), state.style), // 櫍：有蓮華的彩畫才畫（同尺寸只畫一次）
+  ]);
 
   // 畫的時候使用者又改了東西 → 這張已經過期，丟掉
   if (token !== paintToken) {
@@ -86,6 +91,7 @@ async function repaintTexture() {
 
   const old = texUrl;
   texUrl = result?.url ?? null;
+  zhiTex = lotus;
   texResult = result;
   texStale = false;
   part('zhu').texture = texUrl;

@@ -107,6 +107,7 @@ export function solidTexture(hex) {
 export async function paintColumn(part, styleId) {
   const style = STYLES[styleId];
   if (!style?.paint) return null;
+  const assets = style.prepare ? await style.prepare() : {}; // 例如先載入華文 SVG
 
   const [uW, uH] = part.mesh.uvSize; // 圓周長、剖面長（分°）
   // 1 分° 幾像素：長邊不超過 2048（太大顯示卡吃不消），也不超過 8（夠清楚了）
@@ -132,7 +133,7 @@ export async function paintColumn(part, styleId) {
       g.fillRect(0, top, w, Math.max(1, bottom - top)); // 至少 1 像素，太細也看得到
     },
   };
-  style.paint(g, c);
+  style.paint(g, c, assets);
 
   // canvas → blob（二進位圖檔）→ blob: 網址（很短，適合放進 HTML 屬性）
   const blob = await new Promise((ok) => canvas.toBlob(ok));
@@ -363,6 +364,7 @@ function inradius(pts) {
  * @param {'dougong'|'liang'} [opts.kind='dougong'] 枓栱之類，或樑額之類（緣道寬度不同）
  * @param {boolean} [opts.isE] 是不是額（丹粉刷飾要畫七朱八白）
  * @param {number} [opts.cunPerFen] 1 分° 幾寸（「不得過一寸」這類絕對尺寸要用）
+ * @param {number} [opts.variant] 五彩遍裝的間裝：0 = 紅地青棱、1 = 青地紅棱
  * @returns {Promise<null | {url:string, sideUV:[number, number]}>}
  *   sideUV：側面該用的貼圖位置，交給 geometry.js 的 withSideUV()
  */
@@ -372,7 +374,7 @@ export function paintOutline(mesh, styleId, opts = {}) {
   // 解析度：最多 16 px/分°，但長邊不超過 2048 像素（闌額、方很長，固定 16 會變成 5000 多像素）
   const px = Math.min(16, 2048 / Math.max(...mesh.uvSize));
   const o = { kind: 'dougong', ...opts };
-  const key = [styleId, px, o.kind, o.isE, o.cunPerFen, JSON.stringify(mesh.outline)].join('|');
+  const key = [styleId, px, o.kind, o.isE, o.cunPerFen, o.variant, JSON.stringify(mesh.outline)].join('|');
   if (!outlineCache.has(key)) outlineCache.set(key, drawOutline(mesh, style, px, o));
   return outlineCache.get(key);
 }
@@ -382,7 +384,9 @@ async function drawOutline(mesh, style, px, opts) {
   const pts = mesh.outline;
   const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
   const minX = Math.min(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
-  const { bands, field, side } = style.layout({ depth: inradius(pts), kind: opts.kind });
+  const depthIn = inradius(pts);
+  const { bands, field, side, pattern } = style.layout({ depth: depthIn, kind: opts.kind, variant: opts.variant });
+  const assets = style.prepare ? await style.prepare(opts) : {}; // 例如先載入華文
 
   const canvas = document.createElement('canvas');
   canvas.width = Math.round(w * px);
@@ -402,8 +406,12 @@ async function drawOutline(mesh, style, px, opts) {
 
   g.save();
   g.clip(path);
-  g.fillStyle = field;                             // 最中心的顏色
-  g.fillRect(0, 0, canvas.width, canvas.height);
+  if (pattern && assets.motif) {                   // 中間鋪華文（碾玉裝、五彩遍裝）
+    tileMotif({ g, px, toCanvas }, assets.motif, pattern.tileH, [minX, minX + w], (minY + maxY) / 2);
+  } else {
+    g.fillStyle = field ?? side;                   // 最中心的顏色
+    g.fillRect(0, 0, canvas.width, canvas.height);
+  }
   g.lineJoin = 'miter';                            // 轉角保持尖角（卷殺的瓣是折線，不是圓弧）
   // 每條色帶的「外緣距離」：累加寬度。第 i 條從 depth[i] 到 depth[i] + 寬
   const depth = [];
@@ -427,4 +435,306 @@ async function drawOutline(mesh, style, px, opts) {
 
   const blob = await new Promise((ok) => canvas.toBlob(ok));
   return { url: URL.createObjectURL(blob), sideUV };
+}
+
+// =============================================================
+// 第三部分：華文（碾玉裝、五彩遍裝「內施五彩諸華」用的花紋）
+// -------------------------------------------------------------
+// 來源：tools/models 裡的海石榴華 SVG（⚠ 圖片來源與授權未確認，目前只在本機開發時讀得到；
+//       build 之後的網站沒有這些檔案，會自動改用程式畫的簡化華文）。
+// 步驟：讀 SVG 文字 →（碾玉裝）依亮度換色 → 畫進 canvas → 找出外框色帶的寬度，只裁中間的華文
+// =============================================================
+
+const MOTIF_FILES = {
+  hong: '/tools/models/punica1_1920.svg',  // 紅地海石榴華
+  qing: '/tools/models/1-1-3-1_1920.svg',  // 青地（深藍底）
+};
+
+/**
+ * 碾玉裝的換色：「淡綠地上描華，用深青剔地」—— 華是淡綠、深淺不同的綠，地是深青。
+ * 依原本顏色的亮度分四級（⚠ 分級門檻是試出來的）。
+ */
+function nianyuColor(hex) {
+  const [r, g, b] = hexToRgb('#' + hex);
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  if (lum > 0.8) return 'e8f4dc';   // 最亮：粉綠（綠華合粉）
+  if (lum > 0.62) return 'a9d98a';  // 三綠
+  if (lum > 0.45) return '5fae45';  // 二綠
+  return '1d3b8c';                  // 暗的（原本的紅地、深色線）：深青剔地
+}
+
+const motifCache = new Map();
+
+/**
+ * 載入華文，回傳「只有中間華文」的 canvas（可以直接 drawImage）。
+ * @param {'hong'|'qing'} key 哪一張
+ * @param {'wucai'|'nianyu'} mode 五彩用原色；碾玉換成青綠
+ * @returns {Promise<{img: HTMLCanvasElement, ground: string}>}
+ */
+export function loadMotif(key, mode) {
+  const k = key + '|' + mode;
+  if (!motifCache.has(k)) motifCache.set(k, buildMotif(key, mode));
+  return motifCache.get(k);
+}
+
+async function buildMotif(key, mode) {
+  try {
+    const res = await fetch(MOTIF_FILES[key]);
+    if (!res.ok) throw new Error(res.status);
+    let text = await res.text();
+    if (mode === 'nianyu') text = text.replace(/fill:#([0-9a-fA-F]{6})/g, (_, h) => 'fill:#' + nianyuColor(h));
+    const url = URL.createObjectURL(new Blob([text], { type: 'image/svg+xml' }));
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    URL.revokeObjectURL(url);
+    const w = img.naturalWidth, h = img.naturalHeight;
+    const full = document.createElement('canvas');
+    full.width = w; full.height = h;
+    const g = full.getContext('2d');
+    g.drawImage(img, 0, 0, w, h);
+    // 找外框：沿左邊中線往右讀，第一段寬度 ≥ 25 像素的同色區域就是華文的地（同 spike 的做法）
+    const row = g.getImageData(0, Math.floor(h / 2), 200, 1).data;
+    let start = 0, runStart = 0, inset = 80;
+    for (let x = 1; x < 200; x++) {
+      const d = Math.abs(row[4 * x] - row[4 * start]) + Math.abs(row[4 * x + 1] - row[4 * start + 1])
+        + Math.abs(row[4 * x + 2] - row[4 * start + 2]);
+      if (d > 36) { start = x; runStart = x; }
+      else if (x - runStart >= 25) { inset = runStart; break; }
+    }
+    inset += 8; // 再往內縮一點，避免留到外框最內圈的色線（華文一層層接起來時會變成一條線）
+    const crop = document.createElement('canvas');
+    crop.width = w - 2 * inset; crop.height = h - 2 * inset;
+    crop.getContext('2d').drawImage(full, inset, inset, crop.width, crop.height, 0, 0, crop.width, crop.height);
+    const p = g.getImageData(inset + 3, Math.floor(h / 2), 1, 1).data;
+    const ground = '#' + [p[0], p[1], p[2]].map((v) => v.toString(16).padStart(2, '0')).join('');
+    return { img: crop, ground };
+  } catch (e) {
+    console.warn('華文 SVG 讀不到，改用簡化華文：', e.message);
+    return fallbackMotif(key, mode);
+  }
+}
+
+/** 讀不到 SVG 時的簡化華文：一條波浪枝條，上下交錯長出四瓣花（程式畫的，不是原圖） */
+function fallbackMotif(key, mode) {
+  const W = 600, H = 200;
+  const c = document.createElement('canvas');
+  c.width = W; c.height = H;
+  const g = c.getContext('2d');
+  const pal = mode === 'nianyu'
+    ? { ground: '#1d3b8c', stem: '#5fae45', petal: '#a9d98a', heart: '#e8f4dc' }
+    : key === 'qing'
+      ? { ground: '#14284f', stem: '#4f9a3a', petal: '#e0603c', heart: '#f2c94c' }
+      : { ground: '#a84848', stem: '#4f9a3a', petal: '#4f78cc', heart: '#f2c94c' };
+  g.fillStyle = pal.ground; g.fillRect(0, 0, W, H);
+  g.strokeStyle = pal.stem; g.lineWidth = 10;
+  g.beginPath();
+  for (let x = 0; x <= W; x += 5) g.lineTo(x, H / 2 + 40 * Math.sin((x / W) * 4 * Math.PI));
+  g.stroke();
+  for (let k = 0; k < 4; k++) {
+    const x = (k + 0.5) * (W / 4), y = H / 2 + (k % 2 ? 40 : -40);
+    g.fillStyle = pal.petal;
+    for (let a = 0; a < 4; a++) {
+      g.beginPath();
+      g.ellipse(x + 22 * Math.cos((a * Math.PI) / 2), y + 22 * Math.sin((a * Math.PI) / 2), 20, 13, (a * Math.PI) / 2, 0, 2 * Math.PI);
+      g.fill();
+    }
+    g.fillStyle = pal.heart; g.beginPath(); g.arc(x, y, 10, 0, 2 * Math.PI); g.fill();
+  }
+  return { img: c, ground: pal.ground };
+}
+
+/**
+ * 把華文鋪滿目前的 clip 範圍：圖高 = tileH（分°），寬照原圖比例，左右上下重複，垂直置中。
+ * @param {object} c drawOutline 給的工具（g、px、toCanvas、minX、minY、maxY…）
+ */
+function tileMotif(c, motif, tileH, xRange, yMid) {
+  const th = tileH * c.px;
+  const tw = th * (motif.img.width / motif.img.height);
+  c.g.fillStyle = motif.ground;
+  c.g.fillRect(0, 0, c.g.canvas.width, c.g.canvas.height);
+  const [cx0] = c.toCanvas(xRange[0], 0);
+  const [cx1] = c.toCanvas(xRange[1], 0);
+  const [, cyMid] = c.toCanvas(0, yMid);
+  const rows = Math.ceil(c.g.canvas.height / th / 2) + 1;
+  for (let j = -rows; j <= rows; j++) {
+    for (let x = cx0 + ((cx1 - cx0) % tw) / 2 - tw; x < cx1; x += tw) {
+      c.g.drawImage(motif.img, x, cyMid - th / 2 + j * th, tw, th);
+    }
+  }
+}
+
+/**
+ * 碾玉裝、五彩遍裝（構件：枓栱、昂、方、額）。原文：
+ *   五彩遍裝：「樑栱之類，外棱四周皆留緣道，用青綠或朱疊暈（樑栿之類緣道，其廣二分。枓栱之類，其廣一分），
+ *            內施五彩諸華，間雜用朱或青綠剔地，外留空緣，與外緣道封暈（其空緣之廣，減外緣道三分之一）。」
+ *   間裝之法：「青地上華文以赤黃紅綠相間，外棱用紅疊暈。紅地上華文青綠，心內以紅相間，外棱用青或綠疊暈。」
+ *   碾玉裝：「樑栱之類外棱四周皆留緣道（緣道之廣並同五彩之製），用青或綠疊暈。
+ *            如綠緣內於淡綠地上描華，用深青剔地，外留空緣，與外緣道封暈。」
+ *   緣道狹小：「緣道等狹小或在高遠處，即不用三青等及深色壓罩。」→ 緣道只用三色、不壓深
+ */
+function huaStyle(kind) {
+  const isWucai = kind === 'wucai';
+  return {
+    name: isWucai ? '五彩遍裝' : '碾玉裝',
+    source: isWucai
+      ? '外棱緣道疊暈（枓栱一分、樑額二分，深色在外），外留空緣（減緣道三分之一），內施海石榴華。'
+        + '間裝：紅地華文配青疊暈外棱、青地華文配紅疊暈外棱，構件之間交錯。⚠ 華文借用 tools/models 的 SVG。'
+      : '外棱緣道青疊暈（枓栱一分、樑額二分，深色在外），外留空緣，內「淡綠地上描華，用深青剔地」。'
+        + '⚠ 華文是把海石榴華 SVG 依亮度改成青綠。',
+    async prepare(opts) {
+      if (!isWucai) return { motif: await loadMotif('hong', 'nianyu') };
+      return { motif: await loadMotif(opts.variant === 1 ? 'qing' : 'hong', 'wucai') };
+    },
+    layout({ depth, kind: k, variant }) {
+      const W = k === 'liang' ? 2 : 1;                 // 緣道之廣：樑栿二分、枓栱一分
+      const kong = (W * 2) / 3;                        // 空緣之廣減外緣道三分之一
+      const fen = 0.15;                                // 青華之外留粉地一暈（⚠ 寬度未載）
+      // 外棱：五彩依地色選（紅地 → 青，青地 → 紅）；碾玉用青。深色在外
+      const outer = isWucai && variant === 1 ? [ZHU.shen, ZHU.er, ZHU.hua] : [QING.da, QING.er, QING.hua];
+      return {
+        bands: [...group(W, outer), [fen, FEN], [kong, isWucai ? FEN : '#e8f4dc']], // 空緣：淺色，和緣道封暈
+        field: null,                                   // 中間鋪華文
+        pattern: { tileH: Math.max(2 * (depth - W - fen - kong), 3) },
+        side: outer[0],
+      };
+    },
+  };
+}
+OUTLINE_STYLES.nianyu = huaStyle('nianyu');
+OUTLINE_STYLES.wucai = huaStyle('wucai');
+
+// =============================================================
+// 第四部分：柱子的錦、華文與櫍的蓮華
+// =============================================================
+
+/**
+ * 細錦（簡化）：菱格地，格線用粉，格心點朱 —— 用來表示「柱頭作細錦或瑣文」。
+ * ⚠ 原文的錦文有很多種（瑣子、簟文、羅地龜文、四出……），這裡先用一種最簡單的菱格。
+ */
+function drawJin(g, c, y0, y1, pal = { ground: '#23409a', line: '#f6f4ec', dot: '#e0603c' }) {
+  const top = c.row(y1), bottom = c.row(y0);
+  g.save();
+  g.beginPath(); g.rect(0, top, c.w, bottom - top); g.clip();
+  g.fillStyle = pal.ground; g.fillRect(0, top, c.w, bottom - top);
+  const cell = 6 * c.px;                                   // 一格 6 分°
+  const n = Math.max(1, Math.round(c.w / cell));           // 圓周上剛好排整數格，接縫才對得上
+  const cw = c.w / n;
+  g.strokeStyle = pal.line; g.lineWidth = Math.max(1, 0.5 * c.px);
+  for (let i = -n; i <= 2 * n; i++) {
+    g.beginPath(); g.moveTo(i * cw, bottom); g.lineTo(i * cw + (bottom - top), top); g.stroke();
+    g.beginPath(); g.moveTo(i * cw, top); g.lineTo(i * cw + (bottom - top), bottom); g.stroke();
+  }
+  g.fillStyle = pal.dot;
+  for (let i = 0; i < n; i++) {
+    for (let y = bottom - cw / 2; y > top; y -= cw) {
+      g.beginPath(); g.arc((i + 0.5) * cw, y, 0.8 * c.px, 0, 2 * Math.PI); g.fill();
+    }
+  }
+  g.restore();
+}
+
+/** 一道疊暈帶（例如「錦之上下作青紅或綠疊暈一道」）：由 y0 往 y1 排 colors */
+function yunBand(g, c, y0, y1, colors) {
+  const step = (y1 - y0) / colors.length;
+  colors.forEach((col, i) => { g.fillStyle = col; c.band(y0 + i * step, y0 + (i + 1) * step); });
+}
+
+/** 華文繞柱一圈：每圈排整數張（接縫對得上），一層一層往上 */
+function wrapMotif(g, c, motif, y0, y1, tileH) {
+  g.fillStyle = motif.ground;
+  c.band(y0, y1);
+  const rows = Math.max(1, Math.round((y1 - y0) / tileH));
+  const rowH = (y1 - y0) / rows;
+  const perRound = Math.max(1, Math.round(c.w / (rowH * c.px * (motif.img.width / motif.img.height))));
+  const tw = c.w / perRound;
+  for (let r = 0; r < rows; r++) {
+    const top = c.row(y0 + (r + 1) * rowH), bottom = c.row(y0 + r * rowH);
+    for (let i = 0; i < perRound; i++) g.drawImage(motif.img, i * tw, top, tw, bottom - top);
+  }
+}
+
+STYLES.wucai = {
+  name: '五彩遍裝',
+  zhi: '#4f78cc',
+  column: '#a84848',
+  lotus: { petals: [QING.hua, QING.er, QING.da], press: MO, ground: '#a84848' }, // 「櫍作青瓣……疊暈蓮華」
+  source: '「柱頭作細錦或瑣文，柱身自柱櫍上亦作細錦，與柱頭相應，錦之上下作青紅或綠疊暈一道。'
+    + '其身內作海石榴等華。」「櫍作青瓣或紅瓣疊暈蓮華。」柱頭、柱脚錦長暫用額廣 30 分°。'
+    + '⚠ 錦先用簡化菱格；錦的長度原文未載。',
+  prepare: async () => ({ motif: await loadMotif('hong', 'wucai') }),
+  paint(g, c, a) {
+    const z = c.zones;
+    wrapMotif(g, c, a.motif, z.footTop, z.headBottom, 45);   // 身內海石榴華（一層約 45 分°高）
+    drawJin(g, c, 0, z.footTop);                              // 柱脚細錦
+    drawJin(g, c, z.headBottom, z.H);                         // 柱頭細錦
+    const yun = [QING.da, QING.er, QING.hua];                 // 錦之上下作青疊暈一道（每道 2 分°）
+    yunBand(g, c, z.footTop, z.footTop + 2, yun);
+    yunBand(g, c, z.headBottom - 2, z.headBottom, [...yun].reverse());
+  },
+};
+
+STYLES.nianyu = {
+  name: '碾玉裝',
+  zhi: '#4f78cc',
+  column: '#4f9a3a',
+  lotus: { petals: [QING.hua, QING.er, QING.da], press: MO, ground: '#1d3b8c' }, // 「櫍作紅暈或青暈蓮華」
+  source: '「柱碾玉，或間白畫，或素綠。柱頭用五彩錦（或只碾玉）。櫍作紅暈或青暈蓮華。」'
+    + '柱頭錦長暫用額廣 30 分°。⚠ 碾玉華文是 SVG 依亮度換色的。',
+  prepare: async () => ({ motif: await loadMotif('hong', 'nianyu') }),
+  paint(g, c, a) {
+    const z = c.zones;
+    wrapMotif(g, c, a.motif, 0, z.headBottom, 45);            // 柱身碾玉
+    drawJin(g, c, z.headBottom, z.H, { ground: '#b8281e', line: '#f2c94c', dot: '#4f78cc' }); // 柱頭五彩錦
+    yunBand(g, c, z.headBottom - 2, z.headBottom, [QING.hua, QING.er, QING.da]);
+  },
+};
+
+const zhiCache = new Map();
+
+/**
+ * 櫍的疊暈蓮華：繞一圈排 16 片蓮瓣，每片「淺色在外，以深色壓心」（原文：華葉等暈，並淺色在外，以深色壓心）。
+ * @param {object} part 櫍（lathe 產生，有 uvSize）
+ * @param {string} styleId STYLES 的 key（要有 lotus）
+ * @returns {Promise<string|null>} 貼圖網址；同樣的尺寸只畫一次
+ */
+export function paintZhi(part, styleId) {
+  const lotus = STYLES[styleId]?.lotus;
+  if (!lotus) return Promise.resolve(null);
+  const key = styleId + '|' + part.mesh.uvSize.join(',');
+  if (!zhiCache.has(key)) zhiCache.set(key, drawLotus(part.mesh.uvSize, lotus));
+  return zhiCache.get(key);
+}
+
+async function drawLotus([uW, uH], lotus) {
+  const px = 12;
+  const w = Math.round(uW * px), h = Math.round(uH * px);
+  const canvas = document.createElement('canvas');
+  canvas.width = w; canvas.height = h;
+  const g = canvas.getContext('2d');
+  g.fillStyle = lotus.ground;
+  g.fillRect(0, 0, w, h);
+  const N = 16, pw = w / N;
+  for (let i = 0; i < N; i++) {
+    // 一片蓮瓣：底部兩點，往上收成圓頭（仰蓮）。⚠ 仰蓮或覆蓮、瓣數，原文未載
+    const x0 = i * pw + pw * 0.06, x1 = (i + 1) * pw - pw * 0.06, xm = (x0 + x1) / 2;
+    const petal = new Path2D();
+    petal.moveTo(x0, h);
+    petal.bezierCurveTo(x0, h * 0.35, xm - pw * 0.25, h * 0.05, xm, h * 0.05);
+    petal.bezierCurveTo(xm + pw * 0.25, h * 0.05, x1, h * 0.35, x1, h);
+    petal.closePath();
+    g.save();
+    g.clip(petal);
+    g.fillStyle = lotus.press;                         // 中心壓深
+    g.fillRect(0, 0, w, h);
+    const bw = pw * 0.11;                              // 每暈寬（約瓣寬的 11%）
+    for (let k = lotus.petals.length - 1; k >= 0; k--) { // 外淺內深：最外面那暈最後畫
+      g.lineWidth = 2 * bw * (k + 1);
+      g.strokeStyle = lotus.petals[k];
+      g.stroke(petal);
+    }
+    g.restore();
+  }
+  const blob = await new Promise((ok) => canvas.toBlob(ok));
+  return URL.createObjectURL(blob);
 }

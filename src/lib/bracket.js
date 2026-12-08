@@ -83,9 +83,10 @@ export const GONG = {
  * @param {number} o.ban    每頭幾瓣
  * @param {number} o.banLen 每瓣長（分°）
  * @param {number} [o.sha=9] 下殺幾分（端面下段被削掉的高度）
+ * @param {boolean|object} [o.yan] 要不要開栱眼（見 gongYanTop）。true = 用預設的坐枓位置
  * @returns {Array<[number, number]>} 逆時針的輪廓點；x 置中、底面在 y = 0（和 box() 一樣）
  */
-export function juanshaOutline({ len, height, ban, banLen, sha = 9 }) {
+export function juanshaOutline({ len, height, ban, banLen, sha = 9, yan }) {
   const E = len / 2;
   // 第 k 條斜線（k = 1…n）：通過 B_k、A_k，寫成 y = m·(x - bx)
   const lines = [];
@@ -104,14 +105,44 @@ export function juanshaOutline({ len, height, ban, banLen, sha = 9 }) {
   }
   right.push([E, sha]);
 
-  // 整個輪廓（逆時針）：右端卷殺 → 右上角 → 左上角 → 左端卷殺（右端的鏡射）
+  // 整個輪廓（逆時針）：右端卷殺 → 頂面（由右往左，可能有栱眼）→ 左端卷殺（右端的鏡射）
   const left = right.map(([x, y]) => [-x, y]).reverse();
-  return [...right, [E, height], [-E, height], ...left];
+  const top = yan ? gongYanTop(E, height, yan === true ? {} : yan) : [[E, height], [-E, height]];
+  return [...right, ...top, ...left];
 }
 
-/** 一根栱：卷殺輪廓擠出材厚（10 分°）。沿 X 方向放（長度在 X、厚度在 Z） */
+/**
+ * 栱眼：栱的頂面，在「坐枓處」之間往下挖。
+ * 條文（卷四〈栱〉，⚠ 依記憶，請拿原文核對）：
+ *   「凡栱，兩頭及中心各留坐枓處，餘並為栱眼，深三分。
+ *     如用足材栱，則更加一栔，隱出心枓及栱眼。」
+ * → 單材栱：兩頭的散枓、中心的齊心枓底下留平，其餘挖下 3 分°。
+ *   足材栱（例如華栱）不挖，而是在側面「隱出」（淺浮雕），這裡還沒做。
+ * @param {number} E 栱長的一半
+ * @param {number} H 栱高
+ * @param {object} o
+ * @param {number[]} [o.seats] 坐枓的中心 x；預設 = 兩頭散枓（離栱頭 8 分°）＋ 中心
+ * @param {number} [o.seatHalf=6] 坐枓處的半寬（散枓底寬 16 - 2×2 = 12 的一半）
+ * @param {number} [o.depth=3] 栱眼深
+ * @param {number} [o.ramp=1.5] 從坐枓處斜下去的水平長度（⚠ 條文未載，暫定）
+ * @returns {Array<[number, number]>} 頂面的點，由右往左
+ */
+export function gongYanTop(E, H, { seats, seatHalf = 6, depth = 3, ramp = 1.5 } = {}) {
+  const s = (seats ?? [E - 8, 0, -(E - 8)]).slice().sort((a, b) => b - a); // 由右往左
+  const pts = [[E, H]];
+  for (let k = 0; k < s.length - 1; k++) {
+    const a = s[k] - seatHalf;      // 右邊坐枓處的左緣
+    const b = s[k + 1] + seatHalf;  // 左邊坐枓處的右緣
+    if (a - b <= 2 * ramp) continue; // 兩個坐枓靠太近，中間不挖
+    pts.push([a, H], [a - ramp, H - depth], [b + ramp, H - depth], [b, H]);
+  }
+  pts.push([-E, H]);
+  return pts;
+}
+
+/** 一根栱：卷殺輪廓擠出材厚（10 分°）。沿 X 方向放（長度在 X、厚度在 Z）。單材栱開栱眼 */
 function gongMesh(spec, height) {
-  return extrude(juanshaOutline({ ...spec, height }), 10);
+  return extrude(juanshaOutline({ ...spec, height, yan: height === 15 }), 10);
 }
 
 /**
@@ -270,7 +301,7 @@ export function buildParts(p) {
       mesh: gongMesh(GONG.nidao, 15),
       position: [0, yGong, 0], explode: [0, 100, 0],
       note: '「長六十二分，每頭以四瓣卷殺，每瓣長三分半」，單材（高 15 分°、厚 10 分°），沿面闊方向。'
-        + '栱頭「上留六分，下殺九分」。⚠ 卷殺的畫法依條文解讀，待核對。',
+        + '栱頭「上留六分，下殺九分」；兩頭及中心留坐枓處，其餘開栱眼深三分。⚠ 卷殺畫法、栱眼條文待核對。',
     },
     {
       id: 'huagong', name: '華栱', type: '栱', material: '木',
