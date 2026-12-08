@@ -194,12 +194,170 @@ function faceNormal(ps) {
   return normalize(nrm);
 }
 
+/**
+ * 擠出（extrude）：把 XY 平面上的 2D 輪廓，往 Z 方向擠出厚度，變成 3D 形狀。
+ * 像擠牙膏：管口的形狀（輪廓）決定牙膏條的截面。栱、昂、耍頭、替木都是「側面有輪廓、厚度固定」。
+ *
+ * 例：一個 62×15 的長方形輪廓，厚 10 → 等於 box(62, 15, 10)，但兩端可以換成卷殺的折線。
+ *   extrude([[-31,0], [31,0], [31,15], [-31,15]], 10)
+ *
+ * 位置：輪廓的 x、y 原樣保留；厚度方向置中（z 從 -depth/2 到 +depth/2）。要轉方向就接著用 rotate()。
+ * 輪廓可以是凹的（例如有缺口的耍頭）：前後兩面會先切成三角形（耳切法），不會畫錯。
+ * 輪廓順時針、逆時針都可以，程式會自己轉成逆時針。
+ *
+ * UV（貼圖座標）：
+ *   前面（+Z）：u = (x - 最左) / 寬，v = (y - 最下) / 高 → 圖片「照輪廓的座標」貼上去
+ *   後面（-Z）：u 左右反過來，從後面看圖才不會變成鏡像
+ *   側面一圈 ：u = 沿輪廓走過的長度 / 周長，v = 0（後）～ 1（前）
+ *              或用 opts.sideUV 指定一個點，例如 [0.5, 0]：側面全部取圖上那一點的顏色
+ *              （側面很窄，常常只要一個顏色，例如最外圈疊暈的顏色）
+ *   uvSize = [寬, 高]：前後面對應的實際尺寸，畫貼圖時用來決定長寬比
+ *   outline：整理過的輪廓（逆時針），畫貼圖時可以直接拿來裁切（clip），保證和形狀對齊
+ * @param {Array<[number, number]>} outline 2D 輪廓 [[x, y], ...]，頭尾不用重複
+ * @param {number} depth 厚度（Z 方向）
+ * @param {object} [opts]
+ * @param {[number, number]} [opts.sideUV] 側面一律用這個 UV（不給就沿輪廓攤平）
+ */
+export function extrude(outline, depth, opts = {}) {
+  // 1) 整理輪廓：去掉「最後一點 = 第一點」的重複，並統一成逆時針
+  let pts = outline.slice();
+  const [fx, fy] = pts[0], [lx, ly] = pts[pts.length - 1];
+  if (fx === lx && fy === ly) pts.pop();
+  if (signedArea(pts) < 0) pts.reverse();
+  const n = pts.length;
+  const zf = depth / 2, zb = -depth / 2;
+
+  const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minY = Math.min(...ys), maxY = Math.max(...ys);
+  const w = maxX - minX || 1, h = maxY - minY || 1;
+
+  // 2) 頂點：前面一圈（編號 0～n-1）、後面一圈（編號 n～2n-1）
+  const points = [
+    ...pts.map(([x, y]) => [x, y, zf]),
+    ...pts.map(([x, y]) => [x, y, zb]),
+  ];
+  const faces = [];
+  const uvs = [];
+  const uvFaces = [];
+
+  // 3) 前面、後面：切成三角形
+  const tris = triangulate(pts);
+  //    前面的 UV（編號 0～n-1）、後面的 UV（編號 n～2n-1）
+  for (const [x, y] of pts) uvs.push([(x - minX) / w, (y - minY) / h]);
+  for (const [x, y] of pts) uvs.push([(maxX - x) / w, (y - minY) / h]);
+  for (const [a, b, c] of tris) {
+    faces.push([a, b, c]);                 // 前面：逆時針 → 法向量朝 +Z
+    uvFaces.push([a, b, c]);
+    faces.push([n + c, n + b, n + a]);     // 後面：順序反過來 → 法向量朝 -Z
+    uvFaces.push([n + c, n + b, n + a]);
+  }
+
+  // 4) 側面：每一條邊一個四邊形 [前 i, 後 i, 後 i+1, 前 i+1]（這個順序法向量朝外）
+  //    側面的 UV 另外編號：沿輪廓 n+1 個位置 × 後、前兩排（多一個位置是為了接縫 u = 1）
+  const along = [0];
+  for (let i = 0; i < n; i++) {
+    const [x0, y0] = pts[i], [x1, y1] = pts[(i + 1) % n];
+    along.push(along[i] + Math.hypot(x1 - x0, y1 - y0));
+  }
+  const perimeter = along[n] || 1;
+  const sideStart = uvs.length;
+  if (opts.sideUV) uvs.push(opts.sideUV);  // 只要一個 UV，所有側面的角都用它
+  else for (let i = 0; i <= n; i++) uvs.push([along[i] / perimeter, 0], [along[i] / perimeter, 1]);
+  for (let i = 0; i < n; i++) {
+    const j = (i + 1) % n;
+    faces.push([i, n + i, n + j, j]);
+    if (opts.sideUV) { uvFaces.push([sideStart, sideStart, sideStart, sideStart]); continue; }
+    const back = sideStart + 2 * i, front = back + 1;    // 第 i 個位置的後、前
+    uvFaces.push([front, back, back + 2, front + 2]);    // 第 i+1 個位置 = 往後挪 2
+  }
+
+  return { points, faces, uvs, uvFaces, uvSize: [w, h], outline: pts };
+}
+
+/** 2D 多邊形的「有號面積」：正 = 逆時針，負 = 順時針 */
+function signedArea(pts) {
+  let s = 0;
+  for (let i = 0; i < pts.length; i++) {
+    const [x0, y0] = pts[i], [x1, y1] = pts[(i + 1) % pts.length];
+    s += x0 * y1 - x1 * y0;
+  }
+  return s / 2;
+}
+
+/**
+ * 耳切法（ear clipping）：把逆時針的簡單多邊形切成三角形，凹多邊形也可以。
+ * 想法：找一個「耳朵」—— 相鄰三點 a、b、c 在 b 處往外凸，而且三角形 abc 裡面沒有別的頂點，
+ *       就把這個三角形切下來、拿掉 b，重複到只剩一個三角形。
+ * @returns {Array<[number, number, number]>} 三角形，每個是三個頂點編號（逆時針）
+ */
+function triangulate(pts) {
+  const cross2 = (a, b, c) => (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  const inTri = (p, a, b, c) => cross2(a, b, p) >= 0 && cross2(b, c, p) >= 0 && cross2(c, a, p) >= 0;
+  const same = (p, q) => p[0] === q[0] && p[1] === q[1];
+  const idx = pts.map((_, i) => i);
+  const tris = [];
+  while (idx.length > 3) {
+    let cut = false;
+    for (let k = 0; k < idx.length; k++) {
+      const ia = idx[(k + idx.length - 1) % idx.length], ib = idx[k], ic = idx[(k + 1) % idx.length];
+      const a = pts[ia], b = pts[ib], c = pts[ic];
+      if (cross2(a, b, c) <= 1e-9) continue; // b 處是凹的（或三點共線），不是耳朵
+      const blocked = idx.some((j) => {
+        if (j === ia || j === ib || j === ic) return false;
+        const p = pts[j];
+        return !same(p, a) && !same(p, b) && !same(p, c) && inTri(p, a, b, c);
+      });
+      if (blocked) continue;
+      tris.push([ia, ib, ic]);
+      idx.splice(k, 1);
+      cut = true;
+      break;
+    }
+    if (!cut) {
+      // 輪廓有問題（例如自己交叉），找不到耳朵：剩下的用扇形硬切，至少不會少一塊面
+      console.warn('extrude：輪廓可能自我交叉，三角化結果可能不正確');
+      for (let k = 1; k < idx.length - 1; k++) tris.push([idx[0], idx[k], idx[k + 1]]);
+      return tris;
+    }
+  }
+  tris.push(idx);
+  return tris;
+}
+
 /** 平移：回傳新的網格，不改原本的（UV、smooth 等其他欄位原樣帶著走） */
 export function translate(mesh, [dx, dy, dz]) {
   return {
     ...mesh,
     points: mesh.points.map(([x, y, z]) => [x + dx, y + dy, z + dz]),
   };
+}
+
+/**
+ * 旋轉：繞某個軸轉一個角度，回傳新的網格（不改原本的；UV 等其他欄位原樣帶著走）。
+ * 角度用「度」。方向用右手定則：右手大拇指指向軸的正方向，四指彎曲的方向就是正的角度。
+ *   例：rotate(mesh, 'z', 90) → 原本朝 +X 的東西，轉到朝 +Y
+ *   例：rotate(椽, 'z', -30, [0, 300, 0]) → 繞著 (0, 300, 0) 這點轉，像椽子以檐口為支點斜放
+ * @param {object} mesh
+ * @param {'x'|'y'|'z'|number[]} axis 軸：'x'、'y'、'z'，或任意方向 [x, y, z]
+ * @param {number} degrees 角度（度）
+ * @param {number[]} [center=[0,0,0]] 繞哪一點轉
+ */
+export function rotate(mesh, axis, degrees, center = [0, 0, 0]) {
+  const k = typeof axis === 'string'
+    ? { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] }[axis]
+    : normalize(axis);
+  if (!k) throw new Error(`rotate：不認得的軸 ${axis}`);
+  const t = (degrees * Math.PI) / 180;
+  const c = Math.cos(t), s = Math.sin(t);
+  // 羅德里格旋轉公式：v' = v·cos + (k × v)·sin + k·(k·v)·(1 − cos)
+  // （先把旋轉中心移到原點，轉完再移回去）
+  const points = mesh.points.map((p) => {
+    const v = [p[0] - center[0], p[1] - center[1], p[2] - center[2]];
+    const kv = cross(k, v), d = dot(k, v);
+    return [0, 1, 2].map((i) => v[i] * c + kv[i] * s + k[i] * d * (1 - c) + center[i]);
+  });
+  return { ...mesh, points };
 }
 
 /**
