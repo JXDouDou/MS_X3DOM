@@ -23,10 +23,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
@@ -38,10 +38,10 @@ jobs:
         run: npm run build
 
       - name: Pages setting
-        uses: actions/configure-pages@v5
+        uses: actions/configure-pages@v6
       
       - name: Upload artifact # upload /dist to GitHub Pages
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: dist
       
@@ -55,4 +55,4 @@ jobs:
     steps:
       - name: Deploy to GitHub Pages
         id: deployment # 取個 id，上面的 url 才能引用它的結果
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
