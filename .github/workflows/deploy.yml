@@ -1,0 +1,58 @@
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch: # 另外在 Actions 頁面多一個「手動執行」按鈕
+
+# ---- 這個流程可以做什麼（權限）----
+permissions:
+  contents: read # 讀取程式碼
+  pages: write # 寫入 GitHub Pages 發布到 Pages
+  id-token: write # 產生 OIDC token  讓 Pages 確認「是這個 repo 的流程在發布」
+
+# ---- 同一時間只跑一個部署，避免兩次 push 互相蓋掉 ----
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  # ======== 工作一：build ========
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v3
+        with:
+          node-version: '22'
+          cache: 'npm'
+        
+      - name: Install patches
+        run: npm ci
+
+      - name: Build project # build /dist
+        run: npm run build
+
+      - name: Pages setting
+        uses: actions/configure-pages@v5
+      
+      - name: Upload artifact # upload /dist to GitHub Pages
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+      
+   # ======== 工作二：deploy ========
+  deploy:
+    needs: build # 等 build 成功才開始；build 失敗就不部署
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}   # 部署完，在 Actions 頁面顯示網址
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment # 取個 id，上面的 url 才能引用它的結果
+        uses: actions/deploy-pages@v4
