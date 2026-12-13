@@ -2,6 +2,9 @@
 
 營造法式數位平台（x3dom 1.8.3 + Vite）。專案背景見 [docs/BACKGROUND.md](docs/BACKGROUND.md)。
 
+## Site version
+https://jxdoudou.github.io/MS_X3DOM/
+
 ## 本機執行
 
 第一次要先安裝套件：
