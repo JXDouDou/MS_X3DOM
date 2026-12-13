@@ -446,8 +446,8 @@ async function drawOutline(mesh, style, px, opts) {
 // =============================================================
 
 const MOTIF_FILES = {
-  hong: '/tools/models/punica1_1920.svg',  // 紅地海石榴華
-  qing: '/tools/models/1-1-3-1_1920.svg',  // 青地（深藍底）
+  hong: '/tools/models/motifs/punica1_1920.svg',  // 紅地海石榴華
+  qing: '/tools/models/motifs/1-1-3-1_1920.svg',  // 青地（深藍底）
 };
 
 /**
