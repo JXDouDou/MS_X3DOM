@@ -5,6 +5,8 @@
 import caiData from './data/cai-deng.json';
 import { buildParts } from './lib/bracket.js';
 import { createScene, gridMarkup } from './lib/x3d-scene.js';
+import { OUTLINE_STYLES, paintOutline } from './lib/caihua.js';
+import { withSideUV } from './lib/geometry.js';
 
 // ---- 小工具：用 id 拿元素 ----
 const $ = (id) => document.getElementById(id);
@@ -16,11 +18,16 @@ const state = {
   columnHeight: 300,     // 分°
   columnDiameter: 42,    // 分°
   taper: 0.07,
+  caihua: 'qingLu',      // 栱的彩畫（OUTLINE_STYLES 的 key）
 };
 window.state = state;    // 讓你在瀏覽器 Console 裡可以直接看
 
 let parts = [];          // 目前的構件清單
 let selectedId = null;
+
+// 畫好的彩畫：構件 id → { url, sideUV }
+// 栱的尺寸是固定的分°（不跟柱高變），所以換彩畫種類時畫一次，拖滑桿時一直沿用就好
+const painted = new Map();
 
 // ---- 單位換算 ----
 const cai = () => caiData.levels.find((c) => c.id === state.caiId);
@@ -41,10 +48,32 @@ const scene = createScene({
 function regenerate() {
   // cunPerFen：1 分° 是幾寸。柱礎的條文用絕對尺寸（尺），規則層需要知道材等
   parts = buildParts({ ...state, cunPerFen: cai().guangCun / 15 });
+  applyPaint();
   scene.setParts(parts);
   scene.setScale(cmPerFen() / 100); // 公分 → 公尺
   updateLabels();
   renderInfo(); // 尺寸變了，資訊面板也要更新
+}
+
+/** 把畫好的彩畫套到構件上：貼圖網址 + 側面改用最深那一暈的顏色 */
+function applyPaint() {
+  for (const part of parts) {
+    const result = painted.get(part.id);
+    if (!result) continue;
+    part.texture = result.url;
+    part.mesh = withSideUV(part.mesh, result.sideUV);
+  }
+}
+
+/** 換彩畫種類時：替每個「有輪廓」的構件（目前是兩根栱）畫貼圖，畫完再重新產生 */
+async function repaint() {
+  const styleId = state.caihua;
+  const cunPerFen = cai().guangCun / 15; // 丹粉刷飾的白緣道有「不得過一寸」這類絕對尺寸
+  const results = await Promise.all(parts.map(async (p) => [p.id, await paintOutline(p.mesh, styleId, { cunPerFen })]));
+  if (styleId !== state.caihua) return; // 畫的期間使用者又換了種類 → 這批作廢
+  painted.clear();
+  for (const [id, r] of results) if (r) painted.set(id, r);
+  regenerate();
 }
 
 function updateLabels() {
@@ -53,6 +82,7 @@ function updateLabels() {
   $('hVal').textContent = fenText(state.columnHeight);
   $('dVal').textContent = fenText(state.columnDiameter);
   $('tVal').textContent = `${Math.round(state.taper * 100)}%`;
+  $('caihuaInfo').textContent = OUTLINE_STYLES[state.caihua].source;
   // 收分滑桿只對直柱有意義
   $('taperField').hidden = state.columnShape !== 'straight';
 }
@@ -82,6 +112,7 @@ function renderInfo() {
       <tr><th>高（Y）</th><td>${fenText(y)}</td></tr>
       <tr><th>寬（Z）</th><td>${fenText(z)}</td></tr>
       <tr><th>材等</th><td>${cai().name}</td></tr>
+      ${part.texture ? `<tr><th>彩畫</th><td>${OUTLINE_STYLES[state.caihua].name}</td></tr>` : ''}
     </table>
     <p class="note">${part.note}</p>`;
 }
@@ -111,6 +142,15 @@ $('caiDeng').value = state.caiId;
 $('caiDeng').addEventListener('change', (e) => {
   state.caiId = Number(e.target.value);
   regenerate();
+  repaint(); // 換材等：絕對尺寸換算成分°會變，彩畫要重畫
+});
+
+// 彩畫選單
+for (const [id, s] of Object.entries(OUTLINE_STYLES)) $('caihua').add(new Option(s.name, id));
+$('caihua').value = state.caihua;
+$('caihua').addEventListener('change', (e) => {
+  state.caihua = e.target.value;
+  repaint();
 });
 
 $('columnShape').addEventListener('change', (e) => {
@@ -159,5 +199,6 @@ document.addEventListener('keydown', (e) => {
 
 // ---- 第一次畫面 ----
 regenerate();
+repaint(); // 貼圖畫好後會再呼叫一次 regenerate()
 // x3dom 初始化完成後會呼叫 x3dom.runtime.ready
 x3dom.runtime.ready = () => fit();

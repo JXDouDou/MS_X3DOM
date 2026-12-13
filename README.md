@@ -23,10 +23,15 @@ npm run dev
 | 檔案 | 作用 |
 |---|---|
 | `index.html` | 首頁（入口 hub） |
-| `lab.html` + `src/lab.js` | 構件實驗室：調參數、點構件看資訊、拆開／組合 |
-| `src/lib/geometry.js` | 幾何產生器（純函式：尺寸 → 頂點和面） |
-| `src/lib/bracket.js` | 構件規則：用參數產生柱 + 枓栱（單位：分°） |
-| `src/lib/x3d-scene.js` | 把構件資料畫成 x3dom 節點、拆開動畫、選取高亮 |
+| `lab.html` + `src/lab.js` | 構件實驗室：調參數、點構件看資訊、拆開／組合、栱枓上疊暈 |
+| `column.html` + `src/column.js` | 彩畫柱：柱礎、櫍、柱身，貼圖依柱子尺寸重畫 |
+| `puzuo.html` + `src/puzuo.js` | 彩畫鋪作：整組柱頭鋪作，切換彩畫種類 |
+| `src/lib/geometry.js` | 幾何產生器（純函式：尺寸 → 頂點、面、UV）：box、frustum、lathe、extrude、rotate… |
+| `src/lib/bracket.js` | 構件規則：柱、柱礎、枓、卷殺栱（單位：分°） |
+| `src/lib/column.js` | 櫍、柱頭柱脚分段、彩畫柱的構件 |
+| `src/lib/puzuo.js` | 整組柱頭鋪作（栱、昂、耍頭、方、椽、飛子） |
+| `src/lib/caihua.js` | 彩畫規則：依卷十四產生貼圖（棱間裝、丹粉、碾玉、五彩） |
+| `src/lib/x3d-scene.js` | 把構件資料畫成 x3dom 節點、貼圖、拆開動畫、選取高亮 |
 | `src/data/cai-deng.json` | 材等表 |
 | `walk.html` + `src/walk.js` | 建築漫遊：第一人稱 / 環繞；示範殿堂或外部模型 |
 | `src/lib/hall.js`、`src/lib/walker.js` | 示範殿堂產生器、第一人稱控制 |

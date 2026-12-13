@@ -10,21 +10,43 @@
 //       <shape> … <indexedfaceset> … </shape>   ← 形狀，參數改了就整個換掉
 // =============================================================
 
-/** 把網格轉成 <shape> 的 HTML 字串 */
-function shapeMarkup(mesh, color) {
+/**
+ * 把網格轉成 <shape> 的 HTML 字串
+ * @param {object} mesh    { points, faces, uvs?, uvFaces?, smooth? }
+ * @param {number[]} color [r, g, b]，0～1
+ * @param {string} [texture] 貼圖網址（圖檔路徑、blob: 網址都可以）。要有貼圖，mesh 也必須有 uvs
+ */
+export function shapeMarkup(mesh, color, texture) {
   // coordinate 的 point："x y z, x y z, ..."
   const point = mesh.points.map((p) => p.map((v) => +v.toFixed(3)).join(' ')).join(', ');
   // coordIndex：每個面的頂點編號，面與面之間用 -1 隔開
   const coordIndex = mesh.faces.map((f) => f.join(' ') + ' -1').join(' ');
+
+  // 有貼圖才輸出 UV。沒有貼圖時就不輸出，x3dom 走原本比較省的路線
+  const useTex = Boolean(texture && mesh.uvs);
+  if (texture && !mesh.uvs) console.warn('shapeMarkup：這個網格沒有 uvs，貼圖會被忽略');
+  let texNode = '', uvAttr = '', uvNode = '';
+  if (useTex) {
+    // url 是 MFString（字串陣列），所以外面單引號、裡面雙引號：url='"a.png"'
+    texNode = `<imagetexture url='"${texture}"'></imagetexture>`;
+    // texCoordIndex：和 coordIndex 一樣的格式，但編號指向 texturecoordinate 的 point
+    uvAttr = ` texCoordIndex="${mesh.uvFaces.map((f) => f.join(' ') + ' -1').join(' ')}"`;
+    const uvPoint = mesh.uvs.map((q) => q.map((v) => +v.toFixed(4)).join(' ')).join(', ');
+    uvNode = `<texturecoordinate point="${uvPoint}"></texturecoordinate>`;
+  }
+
   // 注意：HTML 裡的 x3dom 標籤不能寫成 <box/> 這種自我結束的寫法，一定要有結束標籤
   // creaseAngle：相鄰面夾角小於它就「抹平」光影。圓柱要抹平；方塊設 0，稜角才清楚
+  // 有貼圖時，貼圖的顏色會取代 diffuseColor（光影照算），所以 color 只在沒貼圖時看得到
   return `
     <shape>
       <appearance>
         <material diffuseColor="${color.join(' ')}" specularColor="0.15 0.15 0.15" shininess="0.2"></material>
+        ${texNode}
       </appearance>
-      <indexedfaceset solid="false" creaseAngle="${mesh.smooth ? 1.2 : 0}" coordIndex="${coordIndex}">
+      <indexedfaceset solid="false" creaseAngle="${mesh.smooth ? 1.2 : 0}" coordIndex="${coordIndex}"${uvAttr}>
         <coordinate point="${point}"></coordinate>
+        ${uvNode}
       </indexedfaceset>
     </shape>`;
 }
@@ -58,8 +80,10 @@ export function createScene({ root, onPick, onHover }) {
   // 被選取的構件發光一點（emissiveColor = 自發光顏色）
   function applyHighlight() {
     for (const [id, el] of nodes) {
-      const mat = el.querySelector('material');
-      if (mat) mat.setAttribute('emissiveColor', id === selectedId ? '0.35 0.3 0.05' : '0 0 0');
+      // 一個構件可能有好幾個形狀（例如枓的前後面、左右面各一張貼圖），每個 material 都要亮
+      for (const mat of el.querySelectorAll('material')) {
+        mat.setAttribute('emissiveColor', id === selectedId ? '0.35 0.3 0.05' : '0 0 0');
+      }
     }
   }
 
@@ -85,7 +109,11 @@ export function createScene({ root, onPick, onHover }) {
           nodes.set(part.id, el);
         }
         // 形狀整個換掉：這就是「依參數重新產生幾何」，不是拉伸
-        el.innerHTML = shapeMarkup(part.mesh, part.color);
+        // part.texture 可有可無：有的話就貼圖
+        // part.shapes 可有可無：一個構件分成好幾個形狀、各自貼圖，例如 [{ mesh, texture }, …]
+        el.innerHTML = part.shapes
+          ? part.shapes.map((s) => shapeMarkup(s.mesh, s.color ?? part.color, s.texture)).join('')
+          : shapeMarkup(part.mesh, part.color, part.texture);
       }
       applyPositions();
       applyHighlight();
@@ -120,6 +148,24 @@ export function createScene({ root, onPick, onHover }) {
       return explodeT > 0.5;
     },
   };
+}
+
+/**
+ * 釋放一張已經不用的貼圖。
+ * 為什麼需要：x3dom 會依「網址」把貼圖快取在顯示卡裡，而且永遠不會自己清掉。
+ * 我們每次重畫彩畫都會產生新的 blob: 網址，不清的話顯示卡記憶體會越吃越多。
+ * ⚠ 這裡動到 x3dom 內部的 cache（不是公開 API），換 x3dom 版本時要重新確認。
+ * @param {HTMLElement} x3dEl <x3d> 元素
+ * @param {string} url 要釋放的貼圖網址（必須已經沒有任何 <imagetexture> 在用）
+ */
+export function releaseTexture(x3dEl, url) {
+  const ctx = x3dEl?.runtime?.canvas?.gl; // x3dom 的繪圖 context（裡面有 cache）
+  const tex = ctx?.cache?.textures?.[url];
+  if (tex) {
+    ctx.ctx3d.deleteTexture(tex);   // ctx3d = WebGL：把顯示卡上的貼圖刪掉
+    delete ctx.cache.textures[url]; // 從 x3dom 的快取表移除
+  }
+  if (url.startsWith('blob:')) URL.revokeObjectURL(url); // 瀏覽器那邊的 blob 也釋放
 }
 
 /** 產生地面格線（單位公尺，每 1 公尺一條），回傳 <shape> 字串 */
