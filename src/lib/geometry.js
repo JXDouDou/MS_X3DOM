@@ -77,7 +77,10 @@ export function lathe(profile, segments = 32) {
     const [r1, y1] = profile[i];
     len.push(len[i - 1] + Math.hypot(r1 - r0, y1 - y0));
   }
-  const total = len[len.length - 1] || 1;
+  const total = len[len.length - 1];
+  // 總長 0 = 所有點疊在同一處，側面面積全是 0。剖面都是程式算出來的，會發生只可能是上游算錯，
+  // 直接報錯停下來（快速失敗），不要用假的數字蓋過去
+  if (!(total > 0)) throw new Error(`lathe：剖面總長為 ${total}，剖面 = ${JSON.stringify(profile)}`);
   const maxR = Math.max(...profile.map(([r]) => r));
 
   // 1) 側面：每一圈 n 個點（頂點），但 UV 每圈 n+1 個（多一個 u=1 的接縫）
