@@ -1,6 +1,6 @@
 # MS_X3DOM
 
-營造法式數位平台（x3dom 1.8.3 + Vite）。專案背景見 [docs/BACKGROUND.md](docs/BACKGROUND.md)。
+營造法式數位平台（x3dom 1.8.3 + Vite）。
 
 ## Site version
 https://jxdoudou.github.io/MS_X3DOM/
