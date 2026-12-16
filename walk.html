@@ -41,6 +41,12 @@
 
           <!-- 外部模型（SketchUp 轉換後的 X3D），選了才載入 -->
           <transform id="extRoot" render="false"></transform>
+          <!-- 拆件版（原型 + 擺放位置，可以點選）-->
+          <transform id="instRoot" render="false"></transform>
+          <!-- 拆件合併版（同款合併成一個網格，比較順，也可以點選）-->
+          <transform id="mergedRoot" render="false"></transform>
+          <!-- 選取時的外框線 -->
+          <transform id="pickBox" render="false"></transform>
         </scene>
       </x3d>
       <div id="tooltip" class="tooltip" hidden></div>
@@ -55,9 +61,18 @@
           <select id="source">
             <option value="hall">示範殿堂（程式產生）</option>
             <option value="ext">北科大大樣（STL 簡化測試版）</option>
+            <option value="merged">北科大大樣（拆件合併版，可點選）</option>
+            <option value="inst">北科大大樣（拆件實例版，很慢）</option>
           </select>
         </label>
         <p class="sub" id="sourceMsg"></p>
+        <!-- 拆件版才有：依類別上色（類別來自 public/models/dayang-groups.json）-->
+        <div id="colorBox" hidden>
+          <label class="field"><span>上色方式</span><select id="colorScheme"></select></label>
+          <label class="field"><span>彩畫（栱、昂、方、枓、柱）</span><select id="paintStyle"></select></label>
+          <p class="sub" id="paintMsg"></p>
+          <ul class="legend" id="legend"></ul>
+        </div>
       </section>
 
       <section id="hallParams">

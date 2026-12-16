@@ -1,0 +1,7 @@
+# Python 套件（只有 tools/outfit_test_py/ 的梭柱曲線工具會用到；網站本身不需要 Python）
+# 安裝：python -m venv .venv → .venv\Scripts\activate → pip install -r requirements.txt
+# 版本是原作者電腦上實際用的（Python 3.11.9）
+numpy==2.4.6
+pandas==3.1.1
+matplotlib==3.11.2
+streamlit==1.67.0

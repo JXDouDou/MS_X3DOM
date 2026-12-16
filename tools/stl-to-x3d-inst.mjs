@@ -1,0 +1,897 @@
+// =============================================================
+// STL → 拆件 + 實例化的 X3D（第 0 層：把構件結構找回來）
+// -------------------------------------------------------------
+// 用法：
+//   node --max-old-space-size=8192 tools/stl-to-x3d-inst.mjs raw/dayang_v8.stl public/models/dayang-inst.x3d --unit 0.01
+//
+//   --unit   STL 的 1 單位 = 幾公尺（公分 = 0.01）
+//   --merge  合併模式：同一個原型的所有複本烘成同一個網格（畫面上只剩約一千個 Shape，比較順）
+//   --ratio  合併模式下，每個原型先簡化成原本的幾成（預設 0.2）
+//
+// 合併模式的用法：
+//   node --max-old-space-size=8192 tools/stl-to-x3d-inst.mjs raw/dayang_v8.stl public/models/dayang-merged.x3d --unit 0.01 --merge
+//
+// 和 stl-to-x3d.mjs 的差別：
+//   舊版把 887 萬個三角形「簡化」成一整坨；這支不簡化，而是找出重複的構件。
+//   SketchUp 的元件被複製很多次，匯出 STL 後雖然沒有名稱，但每一份的形狀、頂點順序都一樣，
+//   只差一個「旋轉 + 平移」。所以可以：
+//     1. 把相連的三角形分成一塊一塊（一塊 ≈ 一個構件）
+//     2. 形狀相同的塊歸成同一個「原型」（prototype）
+//     3. 原型的形狀只寫一次（DEF），其他塊只記擺放位置（USE + Transform）
+//
+// 輸出：
+//   dayang-inst.x3d   原型 + 擺放位置
+//   dayang-inst.json  每個原型、每一塊的資料（點選時查表用）
+// =============================================================
+import fs from 'node:fs';
+import path from 'node:path';
+import { MeshoptSimplifier } from 'meshoptimizer';
+
+// ---------- 讀參數 ----------
+const args = process.argv.slice(2);
+const [inPath, outPath] = args;
+const opt = (name, def) => {
+  const i = args.indexOf(`--${name}`);
+  return i >= 0 ? Number(args[i + 1]) : def;
+};
+const UNIT = opt('unit', 0.01);
+const MERGE = args.includes('--merge');
+const RATIO = opt('ratio', 0.2);
+// 彩畫（合併模式）用：側面的貼圖位置＝貼圖左下角（caihua 會把輪廓外塗成側面色）
+const SIDE_UV = '0.002 0.002'; // 側面用的貼圖位置：貼圖左下角（caihua 會把輪廓外塗成側面色）
+// 初始貼圖：4×4 的單色 SVG（之後漫遊頁會依上色方式換掉）
+const BASE_TEX = 'data:image/svg+xml;base64,' + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="#94785f"/></svg>').toString('base64');
+if (!inPath || !outPath) {
+  console.error('用法：node tools/stl-to-x3d-inst.mjs <輸入.stl> <輸出.x3d> [--unit 0.01]');
+  process.exit(1);
+}
+const t0 = Date.now();
+const log = (...m) => console.log(`[${((Date.now() - t0) / 1000).toFixed(1)}s]`, ...m);
+
+// ---------- 1. 讀 STL + 合併重複頂點（和 stl-to-x3d.mjs 相同） ----------
+const buf = fs.readFileSync(inPath);
+const triCount = buf.readUInt32LE(80);
+if (84 + triCount * 50 !== buf.length) throw new Error('看起來不是二進位 STL（大小對不上）');
+log(`讀入 ${triCount.toLocaleString()} 個三角形`);
+
+const Q = 100; // 座標四捨五入到 0.01 單位，相同就視為同一點
+const cap = 1 << 26, mask = cap - 1;
+const table = new Int32Array(cap).fill(-1);
+const qpos = new Int32Array(triCount * 9);
+const raw = new Float64Array(triCount * 9); // 原始座標（STL 單位、Z 朝上）
+let vertCount = 0;
+const indices = new Uint32Array(triCount * 3);
+for (let t = 0; t < triCount; t++) {
+  const base = 84 + t * 50 + 12;
+  for (let j = 0; j < 3; j++) {
+    const x = buf.readFloatLE(base + j * 12), y = buf.readFloatLE(base + j * 12 + 4), z = buf.readFloatLE(base + j * 12 + 8);
+    const qx = Math.round(x * Q), qy = Math.round(y * Q), qz = Math.round(z * Q);
+    let h = (Math.imul(qx, 73856093) ^ Math.imul(qy, 19349663) ^ Math.imul(qz, 83492791)) & mask;
+    let id;
+    for (;;) {
+      id = table[h];
+      if (id === -1) {
+        id = vertCount++;
+        table[h] = id;
+        qpos[id * 3] = qx; qpos[id * 3 + 1] = qy; qpos[id * 3 + 2] = qz;
+        raw[id * 3] = x; raw[id * 3 + 1] = y; raw[id * 3 + 2] = z;
+        break;
+      }
+      if (qpos[id * 3] === qx && qpos[id * 3 + 1] === qy && qpos[id * 3 + 2] === qz) break;
+      h = (h + 1) & mask;
+    }
+    indices[t * 3 + j] = id;
+  }
+}
+log(`合併後 ${vertCount.toLocaleString()} 個頂點`);
+
+// ---------- 2. 換成 X3D 座標：公尺、Y 朝上、水平置中、最低點 y = 0 ----------
+// STL（SketchUp）是 Z 朝上；X3D 是 Y 朝上 → (x, y, z) 變成 (x, z, -y)
+const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+for (let v = 0; v < vertCount; v++) {
+  for (let a = 0; a < 3; a++) {
+    const c = raw[v * 3 + a];
+    if (c < min[a]) min[a] = c;
+    if (c > max[a]) max[a] = c;
+  }
+}
+const cx = (min[0] + max[0]) / 2, cy = (min[1] + max[1]) / 2, z0 = min[2];
+const P = new Float64Array(vertCount * 3); // X3D 座標（公尺）
+for (let v = 0; v < vertCount; v++) {
+  P[v * 3] = (raw[v * 3] - cx) * UNIT;
+  P[v * 3 + 1] = (raw[v * 3 + 2] - z0) * UNIT;
+  P[v * 3 + 2] = -(raw[v * 3 + 1] - cy) * UNIT;
+}
+const sizeM = [(max[0] - min[0]) * UNIT, (max[2] - min[2]) * UNIT, (max[1] - min[1]) * UNIT];
+log(`尺寸（公尺）：寬 ${sizeM[0].toFixed(2)}、高 ${sizeM[1].toFixed(2)}、深 ${sizeM[2].toFixed(2)}`);
+
+// ---------- 3. 相連的三角形分成一塊一塊（union-find） ----------
+// union-find（併查集）：每個頂點記一個「老大」，同一個三角形的三個頂點合併成同一組
+const parent = new Int32Array(vertCount);
+for (let i = 0; i < vertCount; i++) parent[i] = i;
+const find = (a) => {
+  while (parent[a] !== a) { parent[a] = parent[parent[a]]; a = parent[a]; }
+  return a;
+};
+for (let t = 0; t < triCount; t++) {
+  const a = indices[t * 3], b = indices[t * 3 + 1], c = indices[t * 3 + 2];
+  if (a === b || b === c || a === c) continue; // 退化三角形（面積 0）跳過
+  const ra = find(a);
+  parent[find(b)] = ra;
+  parent[find(c)] = ra;
+}
+// 每一塊：三角形清單
+const pieceOf = new Map(); // 老大頂點 → 塊編號
+const pieces = [];
+for (let t = 0; t < triCount; t++) {
+  const a = indices[t * 3], b = indices[t * 3 + 1], c = indices[t * 3 + 2];
+  if (a === b || b === c || a === c) continue;
+  const r = find(a);
+  let id = pieceOf.get(r);
+  if (id === undefined) { id = pieces.length; pieceOf.set(r, id); pieces.push({ tris: [] }); }
+  pieces[id].tris.push(t);
+}
+// 每一塊：頂點（依第一次出現的順序）、包圍盒
+for (const pc of pieces) {
+  const seen = new Map();
+  for (const t of pc.tris) for (let j = 0; j < 3; j++) {
+    const v = indices[t * 3 + j];
+    if (!seen.has(v)) seen.set(v, seen.size);
+  }
+  pc.verts = [...seen.keys()];
+  pc.local = seen; // 全域頂點 → 塊內編號
+  const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  for (const v of pc.verts) for (let a = 0; a < 3; a++) {
+    const c = P[v * 3 + a];
+    if (c < mn[a]) mn[a] = c;
+    if (c > mx[a]) mx[a] = c;
+  }
+  pc.min = mn; pc.max = mx;
+}
+log(`分成 ${pieces.length.toLocaleString()} 塊`);
+
+// ---------- 4. 形狀相同的塊歸成同一個原型 ----------
+// 先用「三角形數 + 頂點數 + 包圍盒三邊（排序後，公分）」粗分；轉了方向的同一種構件，簽名也一樣
+const groups = new Map();
+for (const pc of pieces) {
+  const d = pc.max.map((v, a) => Math.round((v - pc.min[a]) * 100)).sort((a, b) => a - b);
+  const key = `${pc.tris.length}:${pc.verts.length}:${d.join('x')}`;
+  if (!groups.has(key)) groups.set(key, []);
+  groups.get(key).push(pc);
+}
+
+const TOL = 0.001; // 1 公釐：對得上就算同一個原型
+
+/** 塊的對應點：頂點依順序排好，再加一個「法向量點」（讓扁平的塊也解得出旋轉） */
+function samplePoints(pc) {
+  const pts = pc.verts.map((v) => [P[v * 3], P[v * 3 + 1], P[v * 3 + 2]]);
+  // 用第一個三角形算法向量，從第一個頂點往法向量方向走 1 公尺，當作多一個對應點
+  const t = pc.tris[0];
+  const A = pts[pc.local.get(indices[t * 3])], B = pts[pc.local.get(indices[t * 3 + 1])], C = pts[pc.local.get(indices[t * 3 + 2])];
+  const u = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], w = [C[0] - A[0], C[1] - A[1], C[2] - A[2]];
+  const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+  const len = Math.hypot(...n) || 1;
+  pts.push([A[0] + n[0] / len, A[1] + n[1] / len, A[2] + n[2] / len]);
+  return pts;
+}
+
+/**
+ * 找一個剛體變換（旋轉 R + 平移 t）讓 R·A + t ≈ B。
+ * 做法：最小平方解 3×4 仿射矩陣，再檢查它是不是「純旋轉」（沒有縮放）。
+ * 建築左右對稱，很多構件是另一邊的鏡像：行列式 -1 時記成 mirror，
+ * X3D 用 scale="-1 1 1" 先鏡射、再旋轉（R 的第一欄要反號）。
+ * 回傳 { R, t, mirror } 或 null（對不上）。
+ */
+function rigidFit(A, B) {
+  // 先試純平移（最常見，也最快）
+  const d = [B[0][0] - A[0][0], B[0][1] - A[0][1], B[0][2] - A[0][2]];
+  let ok = true;
+  for (let i = 0; i < A.length && ok; i++) {
+    for (let k = 0; k < 3; k++) if (Math.abs(B[i][k] - A[i][k] - d[k]) > TOL) { ok = false; break; }
+  }
+  if (ok) return { R: null, t: d, mirror: false };
+
+  // 正規方程式：N（4×4）· m = rhs，對 x、y、z 各解一次
+  const N = Array.from({ length: 4 }, () => [0, 0, 0, 0]);
+  const rhs = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]];
+  for (let i = 0; i < A.length; i++) {
+    const h = [A[i][0], A[i][1], A[i][2], 1];
+    for (let r = 0; r < 4; r++) {
+      for (let s = 0; s < 4; s++) N[r][s] += h[r] * h[s];
+      for (let k = 0; k < 3; k++) rhs[k][r] += B[i][k] * h[r];
+    }
+  }
+  const M = [];
+  for (let k = 0; k < 3; k++) {
+    const m = N.map((row, i) => [...row, rhs[k][i]]);
+    for (let i = 0; i < 4; i++) { // 高斯消去（選最大主元）
+      let p = i;
+      for (let r = i + 1; r < 4; r++) if (Math.abs(m[r][i]) > Math.abs(m[p][i])) p = r;
+      [m[i], m[p]] = [m[p], m[i]];
+      if (Math.abs(m[i][i]) < 1e-12) return null; // 解不出來（退化）
+      for (let r = 0; r < 4; r++) if (r !== i) {
+        const f = m[r][i] / m[i][i];
+        for (let s = i; s < 5; s++) m[r][s] -= f * m[i][s];
+      }
+    }
+    M.push(m.map((row, i) => row[4] / row[i]));
+  }
+  const R = M.map((row) => row.slice(0, 3)), t = M.map((row) => row[3]);
+  // 是不是純旋轉：每一欄長度 1、互相垂直（行列式 -1 = 鏡射）
+  const col = (j) => [R[0][j], R[1][j], R[2][j]];
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const c0 = col(0), c1 = col(1), c2 = col(2);
+  if ([c0, c1, c2].some((c) => Math.abs(Math.hypot(...c) - 1) > 0.002)) return null;
+  if (Math.abs(dot(c0, c1)) > 0.002 || Math.abs(dot(c0, c2)) > 0.002 || Math.abs(dot(c1, c2)) > 0.002) return null;
+  const det = dot(c0, [c1[1] * c2[2] - c1[2] * c2[1], c1[2] * c2[0] - c1[0] * c2[2], c1[0] * c2[1] - c1[1] * c2[0]]);
+  // 確認每個點都對得上
+  for (let i = 0; i < A.length; i++) {
+    for (let k = 0; k < 3; k++) {
+      const v = R[k][0] * A[i][0] + R[k][1] * A[i][1] + R[k][2] * A[i][2] + t[k];
+      if (Math.abs(v - B[i][k]) > TOL) return null;
+    }
+  }
+  // 鏡射：M = R'·diag(-1,1,1) → R' = M 的第一欄反號
+  const mirror = det < 0;
+  let Rp = mirror ? R.map((row) => [-row[0], row[1], row[2]]) : R;
+  // Gram-Schmidt：把三欄修成互相垂直、長度 1（最小平方解會有一點點誤差）
+  const cols = [0, 1, 2].map((j) => [Rp[0][j], Rp[1][j], Rp[2][j]]);
+  const norm = (v) => { const l = Math.hypot(...v); return v.map((x) => x / l); };
+  const e0 = norm(cols[0]);
+  const e1 = norm(cols[1].map((x, i) => x - dot(cols[1], e0) * e0[i]));
+  const e2 = [e0[1] * e1[2] - e0[2] * e1[1], e0[2] * e1[0] - e0[0] * e1[2], e0[0] * e1[1] - e0[1] * e1[0]];
+  Rp = [0, 1, 2].map((r) => [e0[r], e1[r], e2[r]]);
+  // 平移跟著重算：用全部點的平均，讓誤差平均分散
+  const S = mirror ? (p) => [-p[0], p[1], p[2]] : (p) => p;
+  const tt = [0, 0, 0];
+  for (let i = 0; i < A.length; i++) {
+    const a = S(A[i]);
+    for (let k = 0; k < 3; k++) tt[k] += (B[i][k] - (Rp[k][0] * a[0] + Rp[k][1] * a[1] + Rp[k][2] * a[2])) / A.length;
+  }
+  return { R: Rp, t: tt, mirror };
+}
+
+/** 旋轉矩陣 → X3D 的 rotation（軸 x y z + 角度） */
+function toAxisAngle(R) {
+  const tr = R[0][0] + R[1][1] + R[2][2];
+  // 角度用 atan2(sin, cos) 算：只用 acos 在接近 0° 或 180° 時很不準
+  const anti0 = [R[2][1] - R[1][2], R[0][2] - R[2][0], R[1][0] - R[0][1]];
+  const angle = Math.atan2(Math.hypot(...anti0) / 2, (tr - 1) / 2);
+  if (angle < 1e-6) return null;
+  let ax;
+  if (Math.PI - angle < 0.05) {
+    // 接近 180° 時 sin 很小，一般公式會不準：改從對稱部分 (R + Rᵀ)/2 = cosθ·I + (1-cosθ)·a·aᵀ 求軸
+    const c = Math.cos(angle);
+    const k = [0, 1, 2].reduce((a, b) => (R[b][b] > R[a][a] ? b : a));
+    ax = [0, 0, 0];
+    ax[k] = Math.sqrt(Math.max(0, (R[k][k] - c) / (1 - c)));
+    for (let j = 0; j < 3; j++) if (j !== k) ax[j] = (R[k][j] + R[j][k]) / (2 * (1 - c) * ax[k]);
+    // 軸的方向（正負號）用反對稱部分決定，讓旋轉方向正確
+    const anti = [R[2][1] - R[1][2], R[0][2] - R[2][0], R[1][0] - R[0][1]];
+    if (anti[0] * ax[0] + anti[1] * ax[1] + anti[2] * ax[2] < 0) ax = ax.map((v) => -v);
+  } else {
+    ax = [R[2][1] - R[1][2], R[0][2] - R[2][0], R[1][0] - R[0][1]];
+  }
+  const len = Math.hypot(...ax) || 1; // 一律正規化成長度 1
+  return [ax[0] / len, ax[1] / len, ax[2] / len, angle];
+}
+
+// ---- 第二種比對：不看頂點順序 ----
+// 有些複本的頂點存放順序不同，上面「照順序對應」的方法會失敗。
+// 這時改成：把原型繞軸轉 90° 的倍數（含翻面＝鏡射），共 48 種擺法，
+// 逐一檢查「轉過去的每個頂點，在另一塊裡都找得到」（以 1 公釐為格子比對）。
+// 建築構件大多只差 90°、180° 或左右鏡像，這樣就夠用。
+const SIGNED_PERMS = [];
+for (const perm of [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]]) {
+  for (let sgn = 0; sgn < 8; sgn++) {
+    const M = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    for (let r = 0; r < 3; r++) M[r][perm[r]] = (sgn >> r) & 1 ? -1 : 1;
+    SIGNED_PERMS.push(M);
+  }
+}
+const mmKey = (x, y, z) => `${Math.round(x * 1000)},${Math.round(y * 1000)},${Math.round(z * 1000)}`;
+/** 塊的頂點（減掉包圍盒中心）→ 1 公釐格子的集合 */
+function vertexSet(pc) {
+  const c = pc.min.map((v, a) => (v + pc.max[a]) / 2);
+  const set = new Set();
+  for (const v of pc.verts) set.add(mmKey(P[v * 3] - c[0], P[v * 3 + 1] - c[1], P[v * 3 + 2] - c[2]));
+  return { set, c };
+}
+/** 找「原型局部頂點 L」經過哪個 M 之後，落在塊 B 的頂點集合裡；回傳和 rigidFit 相同格式 */
+function setFit(pr, pc) {
+  const { set, c: cB } = pc.vset ?? (pc.vset = vertexSet(pc));
+  if (set.size !== pr.localPts.length) return null;
+  const near = (x, y, z) => {
+    if (set.has(mmKey(x, y, z))) return true;
+    // 剛好落在格子邊界時，往四周再找一次
+    for (const dx of [-0.0005, 0.0005]) for (const dy of [-0.0005, 0.0005]) for (const dz of [-0.0005, 0.0005]) {
+      if (set.has(mmKey(x + dx, y + dy, z + dz))) return true;
+    }
+    return false;
+  };
+  for (const M of SIGNED_PERMS) {
+    let ok = true;
+    for (const L of pr.localPts) {
+      const x = M[0][0] * L[0] + M[0][1] * L[1] + M[0][2] * L[2];
+      const y = M[1][0] * L[0] + M[1][1] * L[1] + M[1][2] * L[2];
+      const z = M[2][0] * L[0] + M[2][1] * L[1] + M[2][2] * L[2];
+      if (!near(x, y, z)) { ok = false; break; }
+    }
+    if (!ok) continue;
+    // B = M·L + cB，而 L = A - center。換成 B = R·S·A + t 的形式（S = 鏡射）
+    const det = M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) - M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) + M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
+    const mirror = det < 0;
+    const Rp = mirror ? M.map((row) => [-row[0], row[1], row[2]]) : M;
+    const c = pr.center, Sc = mirror ? [-c[0], c[1], c[2]] : c;
+    const RSc = Rp.map((row) => row[0] * Sc[0] + row[1] * Sc[1] + row[2] * Sc[2]);
+    return { R: Rp, t: [cB[0] - RSc[0], cB[1] - RSc[1], cB[2] - RSc[2]], mirror };
+  }
+  return null;
+}
+
+const protos = []; // { ref: 代表塊, pts, center, localPts, count }
+for (const list of groups.values()) {
+  const local = []; // 這一組裡的原型
+  for (const pc of list) {
+    const B = samplePoints(pc);
+    let hit = null;
+    for (const pr of local) {
+      const fit = rigidFit(pr.pts, B);
+      if (fit) { hit = { pr, fit }; break; }
+    }
+    if (!hit) for (const pr of local) {
+      const fit = setFit(pr, pc);
+      if (fit) { hit = { pr, fit }; break; }
+    }
+    if (!hit) {
+      // 新原型：自己就是代表
+      const pr = { id: protos.length, ref: pc, pts: B, count: 0 };
+      pr.center = pc.min.map((v, a) => (v + pc.max[a]) / 2);
+      pr.localPts = pc.verts.map((v) => [0, 1, 2].map((a) => P[v * 3 + a] - pr.center[a]));
+      protos.push(pr); local.push(pr);
+      hit = { pr, fit: { R: null, t: [0, 0, 0], mirror: false } };
+    }
+    // 擺放位置：B = R·S·A + t（S = 鏡射或不變），A = 原型局部座標 + center → 平移 = R·S·center + t
+    const { R, t, mirror } = hit.fit;
+    const c = hit.pr.center;
+    const Sc = mirror ? [-c[0], c[1], c[2]] : c;
+    const Rc = R ? R.map((row) => row[0] * Sc[0] + row[1] * Sc[1] + row[2] * Sc[2]) : Sc;
+    pc.mirror = mirror;
+    pc.proto = hit.pr.id;
+    pc.translation = [Rc[0] + t[0], Rc[1] + t[1], Rc[2] + t[2]];
+    pc.rotation = R ? toAxisAngle(R) : null;
+    hit.pr.count++;
+  }
+}
+// ---- 自我檢查：照 X3D 的算法（先 scale、再 rotation、再 translation）擺放原型，外框要和原本那塊一樣 ----
+function axisAngleToMatrix([x, y, z, a]) {
+  const c = Math.cos(a), s = Math.sin(a), t = 1 - c;
+  return [
+    [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
+    [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
+    [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+  ];
+}
+let badPlace = 0;
+for (const pc of pieces) {
+  const pr = protos[pc.proto];
+  const Rm = pc.rotation ? axisAngleToMatrix(pc.rotation) : [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  for (const L0 of pr.localPts) {
+    const L = pc.mirror ? [-L0[0], L0[1], L0[2]] : L0;
+    for (let k = 0; k < 3; k++) {
+      const v = Rm[k][0] * L[0] + Rm[k][1] * L[1] + Rm[k][2] * L[2] + pc.translation[k];
+      if (v < mn[k]) mn[k] = v;
+      if (v > mx[k]) mx[k] = v;
+    }
+  }
+  const err = Math.max(...[0, 1, 2].map((k) => Math.max(Math.abs(mn[k] - pc.min[k]), Math.abs(mx[k] - pc.max[k]))));
+  if (err > 0.01) {
+    if (badPlace < 5) log(`⚠ 擺放不對：塊 ${pieces.indexOf(pc)}，原型 ${pc.proto}，誤差 ${err.toFixed(3)} m，rotation=${pc.rotation?.map((v) => v.toFixed(4))}，mirror=${pc.mirror}`);
+    badPlace++;
+  }
+}
+log(`自我檢查：${badPlace} 塊擺放和原本的外框對不上`);
+
+// ---- 家族：不管轉幾度，形狀一樣就是同一家 ----
+// 上面的比對只認得 90° 的旋轉；屋頂各處斜度不同，同一種瓦會被分成好幾十個原型。
+// 這裡用「主軸分析」（PCA）：找出形狀最長、次長、最短的三個方向，量這三個方向的長度，
+// 再加上三角形數、表面積。這些數字不受旋轉、鏡射影響，一樣就歸成同一個家族。
+/** 3×3 對稱矩陣的特徵向量（Jacobi 旋轉法） */
+function eigenSym(A) {
+  const a = A.map((r) => r.slice());
+  const V = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  for (let sweep = 0; sweep < 50; sweep++) {
+    let off = 0;
+    for (let p = 0; p < 3; p++) for (let q = p + 1; q < 3; q++) off += a[p][q] ** 2;
+    if (off < 1e-20) break;
+    for (let p = 0; p < 3; p++) for (let q = p + 1; q < 3; q++) {
+      if (Math.abs(a[p][q]) < 1e-30) continue;
+      const th = (a[q][q] - a[p][p]) / (2 * a[p][q]);
+      const t = Math.sign(th || 1) / (Math.abs(th) + Math.sqrt(th * th + 1));
+      const c = 1 / Math.sqrt(t * t + 1), sn = t * c;
+      for (let k = 0; k < 3; k++) { // 旋轉欄
+        const akp = a[k][p], akq = a[k][q];
+        a[k][p] = c * akp - sn * akq; a[k][q] = sn * akp + c * akq;
+      }
+      for (let k = 0; k < 3; k++) { // 旋轉列
+        const apk = a[p][k], aqk = a[q][k];
+        a[p][k] = c * apk - sn * aqk; a[q][k] = sn * apk + c * aqk;
+      }
+      for (let k = 0; k < 3; k++) {
+        const vkp = V[k][p], vkq = V[k][q];
+        V[k][p] = c * vkp - sn * vkq; V[k][q] = sn * vkp + c * vkq;
+      }
+    }
+  }
+  return [0, 1, 2].map((j) => [V[0][j], V[1][j], V[2][j]]); // 三個特徵向量
+}
+const families = new Map();
+for (const pr of protos) {
+  const L = pr.localPts;
+  const m = [0, 1, 2].map((a) => L.reduce((s, p) => s + p[a], 0) / L.length);
+  const C = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  for (const p of L) for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) C[i][j] += (p[i] - m[i]) * (p[j] - m[j]);
+  const axes = eigenSym(C);
+  const extOf = (e) => {
+    let lo = Infinity, hi = -Infinity;
+    for (const p of L) { const d = p[0] * e[0] + p[1] * e[1] + p[2] * e[2]; lo = Math.min(lo, d); hi = Math.max(hi, d); }
+    return hi - lo;
+  };
+  const order = [0, 1, 2].map((i) => [extOf(axes[i]), axes[i]]).sort((x, y) => y[0] - x[0]);
+  const ext = order.map((o) => o[0]);
+  pr.axes = order.map((o) => o[1]); // 由長到短的三個方向（單位向量）
+  // 表面積
+  let area = 0;
+  for (const t of pr.ref.tris) {
+    const [a, b, c] = [0, 1, 2].map((j) => L[pr.ref.local.get(indices[t * 3 + j])]);
+    const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    area += Math.hypot(u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]) / 2;
+  }
+  pr.pca = ext; pr.area = area;
+  // 2 公分、20 平方公分為一格（太細的話，浮點誤差會讓同一種被分開）
+  const key = `${pr.ref.tris.length}|${ext.map((v) => Math.round(v * 50)).join(',')}|${Math.round(area * 500)}`;
+  if (!families.has(key)) families.set(key, families.size);
+  pr.family = families.get(key);
+}
+log(`家族：${protos.length} 個原型歸成 ${families.size} 個家族（不管旋轉角度，形狀一樣就同一家）`);
+
+const uniqueTris = protos.reduce((s, p) => s + p.ref.tris.length, 0);
+log(`原型 ${protos.length.toLocaleString()} 個；原型的三角形合計 ${uniqueTris.toLocaleString()} 個（全部攤開是 ${triCount.toLocaleString()} 個）`);
+
+// ---------- 5. 推測地板高度（和 stl-to-x3d.mjs 相同的想法） ----------
+// 朝上的水平面面積最大的高度（只看下面 30%）
+const floorBins = new Map();
+for (const pc of pieces) for (const t of pc.tris) {
+  const [a, b, c] = [indices[t * 3], indices[t * 3 + 1], indices[t * 3 + 2]];
+  const ux = P[b * 3] - P[a * 3], uy = P[b * 3 + 1] - P[a * 3 + 1], uz = P[b * 3 + 2] - P[a * 3 + 2];
+  const wx = P[c * 3] - P[a * 3], wy = P[c * 3 + 1] - P[a * 3 + 1], wz = P[c * 3 + 2] - P[a * 3 + 2];
+  const nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
+  const len = Math.hypot(nx, ny, nz);
+  if (!len) continue;
+  const y = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
+  if (Math.abs(ny / len) > 0.98 && y < sizeM[1] * 0.3) {
+    const bin = Math.round(y / 0.05);
+    floorBins.set(bin, (floorBins.get(bin) ?? 0) + len / 2);
+  }
+}
+let floorY = 0, best = 0;
+for (const [bin, area] of floorBins) if (area > best) { best = area; floorY = bin * 0.05; }
+
+// ---------- 6. 寫出 X3D ----------
+const fmt = (n, d = 4) => {
+  const s = n.toFixed(d);
+  return /^-?0\.?0*$/.test(s) ? '0' : s.replace(/\.?0+$/, '');
+};
+const out = fs.createWriteStream(outPath);
+out.write(`<?xml version="1.0" encoding="UTF-8"?>
+<X3D profile="Immersive" version="3.3">
+<head>
+  <meta name="title" content="北科大大樣（拆件${MERGE ? '，同款合併' : ' + 實例化'}）"/>
+  <meta name="source" content="${path.basename(inPath)}，${triCount} 個三角形，${pieces.length} 塊，${protos.length} 個原型"/>
+</head>
+<Scene>
+<Group DEF="dayang">
+`);
+let bakedTris = 0, shapeCount = 0;
+if (MERGE) await writeMerged(); else writeInstanced();
+out.write('</Group>\n</Scene>\n</X3D>\n');
+await new Promise((r) => out.end(r));
+
+/**
+ * 「輪廓擠出厚度」的形狀（栱、昂、方…）：找出正面的 2D 輪廓，給彩畫用。
+ * 判斷方法：沿最短的方向（厚度）看，幾乎所有頂點都落在「前、後」兩個平面上。
+ * 輪廓：後面那個平面上的三角形，只被用到一次的邊就是外框，串成一圈。
+ * 座標：x = 最長方向、y = 次長方向（翻成朝上），單位公尺。回傳 null 代表不是擠出形狀。
+ */
+function extrusionInfo(pr) {
+  const L = pr.localPts, ref = pr.ref;
+  let [e1, e2, e3] = pr.axes;
+  if (e2[1] < 0) e2 = e2.map((v) => -v); // 次長方向朝上（構件的「高」），華文才不會上下顛倒
+  const dot = (p, e) => p[0] * e[0] + p[1] * e[1] + p[2] * e[2];
+  const sv = L.map((p) => dot(p, e3));
+  const smin = Math.min(...sv), smax = Math.max(...sv);
+  const tol = Math.max(0.002, 0.03 * (smax - smin));
+  const onMax = sv.map((v) => Math.abs(v - smax) < tol);
+  const onMin = sv.map((v) => Math.abs(v - smin) < tol);
+  const inPlanes = sv.filter((_, i) => onMax[i] || onMin[i]).length;
+  const why = (r) => { if (process.env.DEBUG_PAINT && Math.round(pr.pca[0] * 100) === Number(process.env.DEBUG_PAINT)) console.log('  原型', pr.id, r); return null; };
+  // 栱的側面可能刻了栱眼（凹進去），所以只要求 60% 的頂點在前後兩面
+  if (inPlanes < L.length * 0.6) return why(`只有 ${(inPlanes / L.length * 100).toFixed(0)}% 頂點在前後兩面`);
+  // 後面平面上的三角形 → 只出現一次的邊
+  const edgeCount = new Map();
+  for (const t of ref.tris) {
+    const v = [0, 1, 2].map((j) => ref.local.get(indices[t * 3 + j]));
+    if (!v.every((i) => onMax[i])) continue;
+    for (let j = 0; j < 3; j++) {
+      const a = v[j], b = v[(j + 1) % 3];
+      const k = a < b ? `${a},${b}` : `${b},${a}`;
+      edgeCount.set(k, (edgeCount.get(k) ?? 0) + 1);
+    }
+  }
+  const adj = new Map();
+  for (const [k, n] of edgeCount) {
+    if (n !== 1) continue;
+    const [a, b] = k.split(',').map(Number);
+    (adj.get(a) ?? adj.set(a, []).get(a)).push(b);
+    (adj.get(b) ?? adj.set(b, []).get(b)).push(a);
+  }
+  // 串成一圈一圈，取面積最大的那圈
+  const seen = new Set();
+  let best = null, bestArea = 0;
+  for (const start of adj.keys()) {
+    if (seen.has(start)) continue;
+    const loop = [start];
+    seen.add(start);
+    let prev = -1, cur = start;
+    for (;;) {
+      const next = (adj.get(cur) ?? []).find((n) => n !== prev && !seen.has(n));
+      if (next === undefined) break;
+      loop.push(next); seen.add(next); prev = cur; cur = next;
+    }
+    if (loop.length < 3) continue;
+    const pts = loop.map((i) => [dot(L[i], e1), dot(L[i], e2)]);
+    let a = 0;
+    for (let i = 0; i < pts.length; i++) { const [x0, y0] = pts[i], [x1, y1] = pts[(i + 1) % pts.length]; a += x0 * y1 - x1 * y0; }
+    if (Math.abs(a) > bestArea) { bestArea = Math.abs(a); best = a < 0 ? pts.reverse() : pts; } // 統一成逆時針
+  }
+  if (!best) return why('找不到外框');
+  const xs = best.map((p) => p[0]), ys = best.map((p) => p[1]);
+  const minX = Math.min(...xs), minY = Math.min(...ys);
+  const w = Math.max(...xs) - minX, h = Math.max(...ys) - minY;
+  // 輪廓面積要接近外框（太小代表抓錯圈，例如只抓到一個洞）
+  if (bestArea < 0.3 * w * h) return why(`輪廓面積只有外框的 ${(bestArea / (w * h) * 100).toFixed(0)}%`);
+  return { e1, e2, e3, minX, minY, w, h, outline: best.map(([x, y]) => [+x.toFixed(4), +y.toFixed(4)]) };
+}
+
+/**
+ * 枓之類的小方塊（尺寸門檻和 tools/dayang-groups.mjs 的「枓」規則相同，改的話兩邊一起改）。
+ * 枓不是擠出形狀（下半部「欹」斜收），改成像彩畫鋪作頁一樣：前後面一張、左右面一張。
+ *   1. 方向：直立面的法向量角度，用「4 倍角」平均（90° 一圈的方向才平均得起來），得到枓的方正方向 a、b
+ *      （不用主軸分析：正方形的齊心枓主軸會算成斜的）
+ *   2. 側面輪廓：從 a 方向看、從 b 方向看，每個高度量最寬的地方；往上取「到目前為止最寬」，
+ *      這樣上面的槽口不會在輪廓上挖洞，下面的欹會留下斜收
+ * 回傳 { a, b, faces: [從 a 看的輪廓, 從 b 看的輪廓] } 或 null
+ */
+function blockInfo(pr) {
+  const [L0, M0, S0] = pr.pca;
+  if (!(L0 <= 0.40 && M0 >= L0 * 0.5 && S0 >= 0.08)) return null;
+  const Lp = pr.localPts, ref = pr.ref;
+  let c4 = 0, s4 = 0;
+  for (const t of ref.tris) {
+    const [A, B, C] = [0, 1, 2].map((j) => Lp[ref.local.get(indices[t * 3 + j])]);
+    const u = [B[0] - A[0], B[1] - A[1], B[2] - A[2]], w = [C[0] - A[0], C[1] - A[1], C[2] - A[2]];
+    const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+    const len = Math.hypot(...n);
+    if (!len || Math.hypot(n[0], n[2]) / len < 0.7) continue; // 只看直立的面
+    const th = Math.atan2(n[2], n[0]);
+    c4 += (len / 2) * Math.cos(4 * th);
+    s4 += (len / 2) * Math.sin(4 * th);
+  }
+  const th0 = Math.atan2(s4, c4) / 4;
+  const a = [Math.cos(th0), 0, Math.sin(th0)], b = [-Math.sin(th0), 0, Math.cos(th0)];
+  const dot = (p, e) => p[0] * e[0] + p[1] * e[1] + p[2] * e[2];
+  // 從某個方向看過去的輪廓：橫軸 = axis，縱軸 = 高度（y）
+  const profile = (axis) => {
+    const xs = Lp.map((p) => dot(p, axis));
+    const cx = (Math.min(...xs) + Math.max(...xs)) / 2;
+    const level = new Map(); // 高度（公釐）→ 這個高度最寬的半寬
+    Lp.forEach((p, i) => {
+      const k = Math.round(p[1] * 1000);
+      level.set(k, Math.max(level.get(k) ?? 0, Math.abs(xs[i] - cx)));
+    });
+    let env = 0;
+    const rows = [...level.keys()].sort((x, y) => x - y).map((k) => { env = Math.max(env, level.get(k)); return [k / 1000, env]; });
+    const right = rows.map(([y, hw]) => [cx + hw, y]);
+    const left = rows.slice().reverse().map(([y, hw]) => [cx - hw, y]);
+    const outline = [...right, ...left].filter((p, i, arr) => i === 0 || p[0] !== arr[i - 1][0] || p[1] !== arr[i - 1][1]);
+    const ox = outline.map((p) => p[0]), oy = outline.map((p) => p[1]);
+    const minX = Math.min(...ox), minY = Math.min(...oy);
+    return { minX, minY, w: Math.max(...ox) - minX, h: Math.max(...oy) - minY, outline: outline.map(([x, y]) => [+x.toFixed(4), +y.toFixed(4)]) };
+  };
+  // 面朝 a 的面（前後）：從 a 方向看，橫軸是 b；面朝 b 的面（左右）：橫軸是 a
+  return { a, b, faces: [profile(b), profile(a)] };
+}
+
+/**
+ * 柱子（尺寸門檻和 tools/dayang-groups.mjs 的「柱」規則相近，改的話兩邊一起看）：
+ *   直立、很長、柱身的橫剖面接近圓（每個高度，側面頂點到中心的距離都差不多）。
+ * 大樣的柱子底下黏著櫍（往外張開的柱脚座），有些柱頂還黏著別的構件，所以：
+ *   柱身半徑 rb：取中段（20%～80% 高）每層最大半徑的中位數
+ *   圓度只檢查櫍以上、90% 高以下這段
+ *   櫍高 zhiH：由下往上，半徑第一次縮到 rb 的 1.08 倍以內的高度
+ * 貼圖座標用「圓柱攤開」：u = 繞中心的角度（一圈 0～1），v = 高度（柱脚 0、柱頂 1）。
+ *   像把一張紙捲成筒包住柱子，紙的寬 = 圓周長、高 = 柱高。
+ * 接縫（u 從 1 跳回 0 的地方）放在某一排頂點的角度上，跨接縫的三角形把 u≈0 的頂點改用 u=1。
+ * 回傳 { cx, cz, ymin, h, rb, zhiH, th0 } 或 null
+ */
+function columnInfo(pr) {
+  const Lp = pr.localPts;
+  const ys = Lp.map((p) => p[1]);
+  const ymin = Math.min(...ys), ymax = Math.max(...ys), h = ymax - ymin;
+  if (h < 2.0) return null;
+  // 只看中段（30%～70% 高）找柱軸：有些柱子柱頂黏著櫨枓和往內伸的栱（整塊外框很寬），
+  // 但中段只有柱身，用中段的外框中心當柱軸才不會偏
+  const midPts = Lp.filter((p) => p[1] - ymin >= 0.3 * h && p[1] - ymin <= 0.7 * h);
+  if (midPts.length < 8) return null;
+  const xs = midPts.map((p) => p[0]), zs = midPts.map((p) => p[2]);
+  const wx = Math.max(...xs) - Math.min(...xs), wz = Math.max(...zs) - Math.min(...zs);
+  if (Math.max(wx, wz) > 1.0 || Math.min(wx, wz) < 0.2 || Math.min(wx, wz) < 0.85 * Math.max(wx, wz)) return null;
+  const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cz = (Math.min(...zs) + Math.max(...zs)) / 2;
+  const rr = Lp.map((p) => Math.hypot(p[0] - cx, p[2] - cz));
+  // 每層（1 公分一層）的最大半徑
+  const hiAt = new Map();
+  Lp.forEach((p, i) => { const k = Math.round((p[1] - ymin) * 100); hiAt.set(k, Math.max(hiAt.get(k) ?? 0, rr[i])); });
+  const rows = [...hiAt.entries()].sort((x, y) => x[0] - y[0]); // [高度 cm, 最大半徑]
+  const mid = rows.filter(([k]) => k >= 20 * h && k <= 75 * h).map(([, v]) => v).sort((x, y) => x - y);
+  if (!mid.length) return null;
+  const rb = mid[mid.length >> 1];
+  const zhiRow = rows.find(([k, v]) => k < 50 * h && v <= rb * 1.08);
+  const zhiH = zhiRow ? zhiRow[0] / 100 : 0;
+  // 柱頂：從半高往上，半徑一直沒超過柱身 1.15 倍的最後一層（再上去就是黏在柱頂的構件）
+  let top = 0;
+  for (const [k, v] of rows) {
+    if (k < 50 * h) continue;
+    if (v > rb * 1.15) break;
+    top = k / 100;
+  }
+  // 圓度：櫍以上、90% 高以下，每層 最近 / 最遠（只看離軸夠遠的側面頂點，不看柱頂柱底的中心點）
+  const level = new Map();
+  Lp.forEach((p, i) => {
+    const y = p[1] - ymin;
+    if (rr[i] < 0.5 * rb || y < zhiH || y > 0.9 * top) return;
+    const k = Math.round(y * 100);
+    const [lo, hi] = level.get(k) ?? [Infinity, 0];
+    level.set(k, [Math.min(lo, rr[i]), Math.max(hi, rr[i])]);
+  });
+  let worst = 1;
+  for (const [lo, hi] of level.values()) worst = Math.min(worst, lo / hi);
+  if (process.env.DEBUG_COL) {
+    console.log(`  柱? 原型 ${pr.id}：高 ${(h * 100).toFixed(1)} cm（柱頂 ${(top * 100).toFixed(1)}）、柱身半徑 ${(rb * 100).toFixed(1)} cm、`
+      + `櫍高 ${(zhiH * 100).toFixed(0)} cm、柱身最差圓度 ${worst.toFixed(3)}`);
+  }
+  if (worst < 0.85) return null; // 不夠圓（可能是方柱）
+  // 接縫：放在柱身某個頂點的角度
+  let iSeam = -1;
+  Lp.forEach((p, i) => { const y = p[1] - ymin; if (y > zhiH && y < 0.9 * top && rr[i] <= 1.15 * rb && (iSeam < 0 || rr[i] > rr[iSeam])) iSeam = i; });
+  const th0 = Math.atan2(Lp[iSeam][2] - cz, Lp[iSeam][0] - cx);
+  // h 回傳「柱頂」高度：貼圖只畫到柱頂，柱頂以上黏著的構件整塊用柱頭色
+  return { cx, cz, ymin, h: top, rb, zhiH, th0 };
+}
+
+/**
+ * 合併模式：
+ *   1. 每個原型先各自簡化（同款的簡化結果一樣，不會這塊瓦和那塊瓦長得不同）
+ *   2. 把它的每一份複本照擺放位置算出世界座標，烘進同一個網格
+ *   3. 網格超過 65000 個頂點就切成下一個 Shape（x3dom 用 16 位元索引比較穩）
+ * 同一個原型的各個 Shape 共用 Appearance（DEF a編號），材質 DEF m編號 → 點選時一樣能「同款一起換色」。
+ */
+async function writeMerged() {
+  await MeshoptSimplifier.ready;
+  const byProto = protos.map(() => []);
+  for (const pc of pieces) byProto[pc.proto].push(pc);
+  const MAXV = 65000;
+  const MAX_TEX_TRIS = 16000;
+  for (const pr of protos) {
+    // 原型的局部網格
+    const ref = pr.ref;
+    const pos = new Float32Array(pr.localPts.flat());
+    let idx = new Uint32Array(ref.tris.length * 3);
+    ref.tris.forEach((t, i) => { for (let j = 0; j < 3; j++) idx[i * 3 + j] = ref.local.get(indices[t * 3 + j]); });
+    // 簡化：目標 = 原本的 RATIO 成，但至少留 12 個三角形。
+    // 誤差上限（meshoptimizer 用「佔這塊大小的比例」表示）：
+    //   小零件（瓦、小枓）數量多、離遠了也看不出差別 → 放寬到 15%
+    //   大構件 → 固定 1 公分（用比例的話，5 公尺的台階 3% 就是 15 公分，階梯會被壓成斜坡）
+    const target = Math.max(36, Math.round((idx.length / 3) * RATIO) * 3);
+    const extent = Math.max(...pr.ref.max.map((v, a) => v - pr.ref.min[a]));
+    const maxErr = idx.length / 3 <= 100 ? 0.15 : Math.min(0.03, 0.01 / extent);
+    if (target < idx.length) {
+      const [simp] = MeshoptSimplifier.simplify(idx, pos, 3, target, maxErr, []);
+      if (simp.length >= 3) idx = simp;
+    }
+    // 拿掉沒用到的頂點
+    const remap = new Map();
+    const used = [];
+    for (const v of idx) if (!remap.has(v)) { remap.set(v, used.length); used.push(v); }
+    const L = used.map((v) => [pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2]]);
+    const T = Array.from(idx, (v) => remap.get(v));
+
+    // 彩畫用的貼圖座標（UV），兩種形狀：
+    //   枓之類的方塊（blk）：貼圖左半給前後面、右半給左右面，頂面底面用側面色
+    //   擠出形狀（ex）：每個頂點投影到正面；正面、背面用投影 UV，側面全部指向 SIDE_UV
+    const dot = (p, e) => p[0] * e[0] + p[1] * e[1] + p[2] * e[2];
+    const col = columnInfo(pr);
+    const blk = col ? null : blockInfo(pr);
+    const ex = col || blk ? null : extrusionInfo(pr);
+    pr.paint = ex;
+    pr.paint4 = blk;
+    pr.paintCol = col;
+    let uvPoints = null, triUV = null;
+    if (col) {
+      // 圓柱攤開：u = 角度（從接縫起算，一圈 0～1）、v = 高度
+      const n0 = L.length;
+      const us = L.map((p) => {
+        const a = Math.atan2(p[2] - col.cz, p[0] - col.cx) - col.th0;
+        return (((a % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)) / (2 * Math.PI);
+      });
+      const vOf = (p) => fmt((p[1] - col.ymin) / col.h, 4);
+      uvPoints = [
+        ...L.map((p, i) => `${fmt(us[i], 4)} ${vOf(p)}`),
+        // 第二份：給跨接縫的三角形用，u 小的那一側改成 +1（貼圖不重複，超過 1 會停在最右邊那一欄）
+        ...L.map((p, i) => `${fmt(us[i] < 0.5 ? us[i] + 1 : us[i], 4)} ${vOf(p)}`),
+        SIDE_UV,
+        '0.5 0.998', // 柱頭色：柱頂黏著的其他構件整塊用這一點的顏色
+      ];
+      // 柱頂黏著的構件：上半段、離軸超過柱身半徑 1.3 倍的頂點
+      //   柱頂以上，或上半段離軸超過柱身半徑 1.3 倍的頂點
+      const stub = L.map((p) => p[1] - col.ymin > col.h + 0.005
+        || (p[1] - col.ymin > col.h / 2 && Math.hypot(p[0] - col.cx, p[2] - col.cz) > 1.3 * col.rb));
+      triUV = [];
+      for (let i = 0; i < T.length; i += 3) {
+        const [p0, p1, p2] = [L[T[i]], L[T[i + 1]], L[T[i + 2]]];
+        const u = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]], w = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+        const len = Math.hypot(...n) || 1;
+        const tu = [us[T[i]], us[T[i + 1]], us[T[i + 2]]];
+        if (stub[T[i]] || stub[T[i + 1]] || stub[T[i + 2]]) triUV.push([2 * n0 + 1, 2 * n0 + 1, 2 * n0 + 1]);
+        else if (Math.abs(n[1]) / len > 0.9) triUV.push([2 * n0, 2 * n0, 2 * n0]);                  // 柱頂、柱底（看不到）
+        else if (Math.max(...tu) - Math.min(...tu) > 0.5) triUV.push([n0 + T[i], n0 + T[i + 1], n0 + T[i + 2]]); // 跨接縫
+        else triUV.push([T[i], T[i + 1], T[i + 2]]);
+      }
+    }
+    if (blk) {
+      const [fa, fb] = blk.faces;
+      const n0 = L.length;
+      uvPoints = [
+        ...L.map((p) => `${fmt(0.5 * (dot(p, blk.b) - fa.minX) / fa.w, 4)} ${fmt((p[1] - fa.minY) / fa.h, 4)}`),
+        ...L.map((p) => `${fmt(0.5 + 0.5 * (dot(p, blk.a) - fb.minX) / fb.w, 4)} ${fmt((p[1] - fb.minY) / fb.h, 4)}`),
+        SIDE_UV,
+      ];
+      triUV = [];
+      for (let i = 0; i < T.length; i += 3) {
+        const [p0, p1, p2] = [L[T[i]], L[T[i + 1]], L[T[i + 2]]];
+        const u = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]], w = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+        const len = Math.hypot(...n) || 1;
+        if (Math.abs(n[1]) / len > 0.9) triUV.push([2 * n0, 2 * n0, 2 * n0]);              // 頂面、底面
+        else if (Math.abs(dot(n, blk.a)) >= Math.abs(dot(n, blk.b))) triUV.push([T[i], T[i + 1], T[i + 2]]); // 前後面
+        else triUV.push([n0 + T[i], n0 + T[i + 1], n0 + T[i + 2]]);                        // 左右面
+      }
+    }
+    if (ex) {
+      uvPoints = L.map((p) => `${fmt((dot(p, ex.e1) - ex.minX) / ex.w, 4)} ${fmt((dot(p, ex.e2) - ex.minY) / ex.h, 4)}`);
+      uvPoints.push(SIDE_UV);
+      const side = L.length;
+      triUV = [];
+      for (let i = 0; i < T.length; i += 3) {
+        const [a, b, c] = [L[T[i]], L[T[i + 1]], L[T[i + 2]]];
+        const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+        const len = Math.hypot(...n) || 1;
+        const cap = Math.abs(dot(n, ex.e3)) / len > 0.9; // 法向量和厚度方向平行 = 正面或背面
+        triUV.push(cap ? [T[i], T[i + 1], T[i + 2]] : [side, side, side]);
+      }
+    }
+
+    // 烘進世界座標
+    let first = true;
+    let pts = [], tri = [], tuv = [];
+    const flush = () => {
+      if (!tri.length) return;
+      const tex = triUV ? `<ImageTexture DEF="t${pr.id}" repeatS="false" repeatT="false" url='"${BASE_TEX}"'/>` : '';
+      const app = first
+        ? `<Appearance DEF="a${pr.id}"><Material DEF="m${pr.id}" diffuseColor="0.58 0.47 0.38" specularColor="0.08 0.08 0.08"/>${tex}</Appearance>`
+        : `<Appearance USE="a${pr.id}"/>`;
+      // 貼圖座標：同一個原型的每個 Shape 共用一份（DEF/USE），只有原型那麼小
+      const uv = triUV
+        ? ` texCoordIndex="${tuv.join(' ')}"`
+        : '';
+      const uvNode = triUV ? (first ? `<TextureCoordinate DEF="uv${pr.id}" point="${uvPoints.join(' ')}"/>` : `<TextureCoordinate USE="uv${pr.id}"/>`) : '';
+      out.write(`<Shape>${app}<IndexedFaceSet solid="false" creaseAngle="0" coordIndex="${tri.join(' ')}"${uv}><Coordinate point="${pts.join(' ')}"/>${uvNode}</IndexedFaceSet></Shape>\n`);
+      first = false; shapeCount++;
+      pts = []; tri = []; tuv = [];
+    };
+    for (const pc of byProto[pr.id]) {
+      // 有貼圖的 Shape 也限制三角形數：texCoordIndex 太長時 x3dom 會「呼叫堆疊溢位」（實測一個 Shape 十幾萬個索引就壞）
+      if (pts.length + L.length > MAXV || (triUV && (tri.length + T.length / 3) > MAX_TEX_TRIS)) flush();
+      const base = pts.length;
+      const Rm = pc.rotation ? axisAngleToMatrix(pc.rotation) : [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+      for (const p0 of L) {
+        const q = pc.mirror ? [-p0[0], p0[1], p0[2]] : p0;
+        pts.push([0, 1, 2].map((k) => fmt(Rm[k][0] * q[0] + Rm[k][1] * q[1] + Rm[k][2] * q[2] + pc.translation[k], 3)).join(' '));
+      }
+      for (let i = 0; i < T.length; i += 3) {
+        // 鏡射會讓三角形的繞行方向反過來，交換兩個頂點改回來（法向量才會朝外）；貼圖座標跟著交換
+        if (pc.mirror) tri.push(`${base + T[i]} ${base + T[i + 2]} ${base + T[i + 1]} -1`);
+        else tri.push(`${base + T[i]} ${base + T[i + 1]} ${base + T[i + 2]} -1`);
+        if (triUV) {
+          const [a, b, c] = triUV[i / 3];
+          tuv.push(pc.mirror ? `${a} ${c} ${b} -1` : `${a} ${b} ${c} -1`);
+        }
+      }
+      bakedTris += T.length / 3;
+    }
+    flush();
+  }
+  log(`合併模式：簡化比例 ${RATIO}，畫出 ${bakedTris.toLocaleString()} 個三角形、${shapeCount} 個 Shape；` +
+    `可上彩畫：擠出形狀 ${protos.filter((p) => p.paint).length} 個原型、枓之類的方塊 ${protos.filter((p) => p.paint4).length} 個原型、柱 ${protos.filter((p) => p.paintCol).length} 個原型`);
+}
+
+function writeInstanced() {
+const written = new Set();
+for (const pc of pieces) {
+  const tr = `translation="${pc.translation.map((v) => fmt(v)).join(' ')}"`;
+  const rot = (pc.rotation ? ` rotation="${pc.rotation.map((v) => fmt(v, 6)).join(' ')}"` : '') +
+    (pc.mirror ? ' scale="-1 1 1"' : '');
+  let shape;
+  if (written.has(pc.proto)) {
+    shape = `<Shape USE="s${pc.proto}"/>`;
+  } else {
+    // 第一次出現：寫出原型的形狀（局部座標 = 代表塊的座標 - 中心）
+    written.add(pc.proto);
+    const pr = protos[pc.proto], ref = pr.ref, c = pr.center;
+    const pts = ref.verts.map((v) => [0, 1, 2].map((a) => fmt(P[v * 3 + a] - c[a])).join(' '));
+    const idx = ref.tris.map((t) => `${ref.local.get(indices[t * 3])} ${ref.local.get(indices[t * 3 + 1])} ${ref.local.get(indices[t * 3 + 2])} -1`);
+    // 每個原型有自己的材質（DEF m編號），之後可以「同款一起換色」
+    shape = `<Shape DEF="s${pc.proto}"><Appearance><Material DEF="m${pc.proto}" diffuseColor="0.58 0.47 0.38" specularColor="0.08 0.08 0.08"/></Appearance>` +
+      `<IndexedFaceSet solid="false" creaseAngle="0" coordIndex="${idx.join(' ')}"><Coordinate point="${pts.join(' ')}"/></IndexedFaceSet></Shape>`;
+  }
+  out.write(`<Transform ${tr}${rot}>${shape}</Transform>\n`);
+  bakedTris += protos[pc.proto].ref.tris.length;
+  shapeCount++;
+}
+}
+
+// ---------- 7. 寫出 JSON：點選時用包圍盒查是哪一塊 ----------
+const r3 = (v) => +v.toFixed(3);
+const meta = {
+  source: path.basename(inPath),
+  originalTriangles: triCount,
+  uniqueTriangles: uniqueTris,
+  mode: MERGE ? 'merged' : 'instanced',
+  triangles: bakedTris, // 畫面上實際畫的三角形數
+  shapes: shapeCount,
+  size: sizeM.map(r3),
+  floorY: r3(floorY),
+  // 原型：三角形數、包圍盒三邊（公尺，排序後）、出現次數
+  protos: protos.map((p) => ({
+    tris: p.ref.tris.length,
+    size: p.ref.max.map((v, a) => v - p.ref.min[a]).sort((a, b) => a - b).map(r3),
+    count: p.count,
+    family: p.family,
+    pca: p.pca.map(r3), // 主軸方向的三個長度（公尺，由長到短）
+    // 擠出形狀才有：正面輪廓（公尺，x = 長、y = 高），漫遊頁用它畫彩畫
+    ...(p.paint ? { paint: { outline: p.paint.outline, size: [r3(p.paint.w), r3(p.paint.h)] } } : {}),
+    // 枓之類的方塊才有：前後面、左右面的側面輪廓（貼圖左半、右半）
+    ...(p.paint4 ? { paint4: p.paint4.faces.map((f) => ({ outline: f.outline, size: [r3(f.w), r3(f.h)] })) } : {}),
+    // 柱：柱身圓周長、柱高、櫍高（公尺），walk.js 換成分°交給 paintColumn
+    ...(p.paintCol ? { paintCol: { size: [r3(2 * Math.PI * p.paintCol.rb), r3(p.paintCol.h)], zhi: r3(p.paintCol.zhiH) } } : {}),
+    area: +p.area.toFixed(4),
+  })),
+  // 每一塊：[原型編號, minX, minY, minZ, maxX, maxY, maxZ]（公尺，X3D 座標）
+  parts: pieces.map((pc) => [pc.proto, ...pc.min.map(r3), ...pc.max.map(r3)]),
+  note: MERGE ? '第 0 層：拆件，同款合併成一個網格（已簡化），還沒有構件名稱' : '第 0 層：拆件 + 實例化，還沒有構件名稱',
+};
+fs.writeFileSync(outPath.replace(/\.x3d$/, '.json'), JSON.stringify(meta));
+log(`完成：${outPath}（${(fs.statSync(outPath).size / 1e6).toFixed(1)} MB），` +
+  `JSON ${(fs.statSync(outPath.replace(/\.x3d$/, '.json')).size / 1e6).toFixed(1)} MB`);
