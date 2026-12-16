@@ -21,6 +21,17 @@ npm run dev
 
 打開 http://localhost:5173 。
 
+### Python 工具（選用）
+
+只有 `tools/outfit_test_py/` 的梭柱曲線工具要用 Python（3.11），網站本身不需要：
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+streamlit run tools/outfit_test_py/suo_curve_app.py
+```
+
 ## 檔案結構
 
 | 檔案 | 作用 |
@@ -39,6 +50,8 @@ npm run dev
 | `walk.html` + `src/walk.js` | 建築漫遊：第一人稱 / 環繞；示範殿堂或外部模型 |
 | `src/lib/hall.js`、`src/lib/walker.js` | 示範殿堂產生器、第一人稱控制 |
 | `tools/stl-to-x3d.mjs` | STL → 簡化 X3D（測試版大樣模型） |
+| `tools/stl-to-x3d-inst.mjs` | STL → 拆件 X3D，可點選構件；`--merge` 同款合併（見下方） |
+| `tools/dayang-groups.mjs` | 拆件版的形狀家族 → 構件類別（自動猜的初稿）與上色方式 |
 
 ## 轉換 SketchUp 匯出的 STL
 
@@ -49,3 +62,29 @@ node --max-old-space-size=8192 tools/stl-to-x3d.mjs raw/dayang_v8.stl public/mod
 ```
 
 `--unit` 是 STL 的 1 個單位等於幾公尺（公分填 0.01）。轉好後打開 `walk.html?source=ext`。
+
+拆件版（把相連的三角形分成一塊塊構件，形狀相同的只存一次）：
+
+```bash
+node --max-old-space-size=8192 tools/stl-to-x3d-inst.mjs raw/dayang_v8.stl public/models/dayang-inst.x3d --unit 0.01
+```
+
+加 `--merge` 會把同一種形狀的所有複本合併成一個網格（先各自簡化），畫面順很多，**平常用這個**：
+
+```bash
+node --max-old-space-size=8192 tools/stl-to-x3d-inst.mjs raw/dayang_v8.stl public/models/dayang-merged.x3d --unit 0.01 --merge
+```
+
+轉好後打開 `walk.html?source=merged`（沒合併的版本是 `?source=inst`，很慢），點構件會顯示尺寸，同一種形狀的構件會一起亮起來。
+
+再把形狀歸成構件類別（瓦、柱、枓…，名稱是程式依尺寸猜的初稿），漫遊頁就能「依類別上色」、切換上色方式：
+
+```bash
+node tools/dayang-groups.mjs public/models/dayang-merged.json public/models/dayang-groups.json
+```
+
+`dayang-groups.json` 可以手改：改類別名稱、把家族編號搬到別的類別、改 `schemes` 裡每個類別的顏色。重新執行會覆蓋手改的內容。
+
+漫遊頁的「彩畫」選單會替栱、昂、方這類「輪廓擠出厚度」的構件畫疊暈（和彩畫鋪作頁同一套畫法，`caihua.js` 的 `paintOutline`）。哪些類別要畫、用哪種緣道寬度，寫在 `dayang-groups.json` 的 `paint`；模型是「1 分° = 1 公分」建的（`fenPerM: 100`）。枓的四面拼成一張貼圖（左半前後面、右半左右面）。柱子用圓柱攤開的貼圖座標，交給彩畫柱頁的 `paintColumn`，柱子的彩畫跟著選單的等級走（棱間裝 → 青綠疊暈棱間裝的柱，丹粉、碾玉、五彩各對各的），最下面一段是櫍（有蓮華的彩畫就畫蓮華）。
+
+`dayang-groups.mjs` 也會替枓、栱做**精確命名**：對照《營造法式》卷四的尺寸（枓比長、廣、高；栱比長、廣、厚，再比兩頭卷殺的瓣數和每瓣長），結果寫在 `dayang-groups.json` 的 `names`。漫遊頁「上色方式」選「依構件名稱」可以看分布，點構件會顯示法式條文和實測尺寸。模型裡有兩種材分：殿身 1 公分／分°，最外圈低處約 0.907（推測是副階，「減殿身一等」）。

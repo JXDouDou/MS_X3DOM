@@ -105,6 +105,12 @@ body.lab { height: 100vh; display: flex; flex-direction: column; }
 .field select, .field input[type="range"] { width: 100%; }
 .field select { padding: 6px; border-radius: 6px; border: 1px solid var(--line); }
 .sub { color: var(--sub); font-size: 0.82rem; margin: -6px 0 12px; line-height: 1.5; }
+/* 圖例：色塊 + 類別名稱 + 塊數 */
+.legend { list-style: none; padding: 0; margin: 0 0 12px; font-size: 0.82rem; }
+.legend li { display: flex; align-items: center; gap: 6px; margin: 3px 0; }
+.legend i { flex: none; width: 12px; height: 12px; border-radius: 3px; border: 1px solid rgba(0, 0, 0, 0.15); }
+.legend span { flex: 1; }
+.legend em { font-style: normal; color: var(--sub); }
 
 .buttons { display: flex; gap: 8px; }
 button {
