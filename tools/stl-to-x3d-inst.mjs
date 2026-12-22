@@ -11,6 +11,11 @@
 // 合併模式的用法：
 //   node --max-old-space-size=8192 tools/stl-to-x3d-inst.mjs raw/dayang_v8.stl public/models/dayang-merged.x3d --unit 0.01 --merge
 //
+// 輸入也可以是 .x3d（教授網站的 99_001.x3d，由 x3d-read.mjs 讀取）：
+//   node tools/stl-to-x3d-inst.mjs raw/prof_99_001/99_001.x3d public/open-models/dayang-99.x3d --merge --ratio 1 --credit "出處與授權"
+//   --err    簡化時最多偏離原形幾公尺，例如 0.002 = 2 公釐（原本就精簡的模型用這個，外形才不會變）
+//   --credit 寫進輸出檔的 <meta name="license">（公開的模型要標出處）
+//
 // 和 stl-to-x3d.mjs 的差別：
 //   舊版把 887 萬個三角形「簡化」成一整坨；這支不簡化，而是找出重複的構件。
 //   SketchUp 的元件被複製很多次，匯出 STL 後雖然沒有名稱，但每一份的形狀、頂點順序都一樣，
@@ -26,6 +31,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { MeshoptSimplifier } from 'meshoptimizer';
+import { readX3d } from './x3d-read.mjs';
 
 // ---------- 讀參數 ----------
 const args = process.argv.slice(2);
@@ -37,52 +43,60 @@ const opt = (name, def) => {
 const UNIT = opt('unit', 0.01);
 const MERGE = args.includes('--merge');
 const RATIO = opt('ratio', 0.2);
+const ERR = opt('err', 0); // 簡化時最多偏離原形幾公尺（0 = 用下面依大小決定的規則）
+const CREDIT = args.includes('--credit') ? args[args.indexOf('--credit') + 1] : '';
 // 彩畫（合併模式）用：側面的貼圖位置＝貼圖左下角（caihua 會把輪廓外塗成側面色）
 const SIDE_UV = '0.002 0.002'; // 側面用的貼圖位置：貼圖左下角（caihua 會把輪廓外塗成側面色）
 // 初始貼圖：4×4 的單色 SVG（之後漫遊頁會依上色方式換掉）
 const BASE_TEX = 'data:image/svg+xml;base64,' + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"><rect width="4" height="4" fill="#94785f"/></svg>').toString('base64');
 if (!inPath || !outPath) {
-  console.error('用法：node tools/stl-to-x3d-inst.mjs <輸入.stl> <輸出.x3d> [--unit 0.01]');
+  console.error('用法：node tools/stl-to-x3d-inst.mjs <輸入.stl 或 .x3d> <輸出.x3d> [--unit 0.01]');
   process.exit(1);
 }
 const t0 = Date.now();
 const log = (...m) => console.log(`[${((Date.now() - t0) / 1000).toFixed(1)}s]`, ...m);
 
 // ---------- 1. 讀 STL + 合併重複頂點（和 stl-to-x3d.mjs 相同） ----------
-const buf = fs.readFileSync(inPath);
-const triCount = buf.readUInt32LE(80);
-if (84 + triCount * 50 !== buf.length) throw new Error('看起來不是二進位 STL（大小對不上）');
-log(`讀入 ${triCount.toLocaleString()} 個三角形`);
+/** 讀二進位 STL，回傳頂點座標（STL 單位、Z 朝上）和三角形的頂點編號 */
+function readStl(file) {
+  const buf = fs.readFileSync(file);
+  const triCount = buf.readUInt32LE(80);
+  if (84 + triCount * 50 !== buf.length) throw new Error('看起來不是二進位 STL（大小對不上）');
 
-const Q = 100; // 座標四捨五入到 0.01 單位，相同就視為同一點
-const cap = 1 << 26, mask = cap - 1;
-const table = new Int32Array(cap).fill(-1);
-const qpos = new Int32Array(triCount * 9);
-const raw = new Float64Array(triCount * 9); // 原始座標（STL 單位、Z 朝上）
-let vertCount = 0;
-const indices = new Uint32Array(triCount * 3);
-for (let t = 0; t < triCount; t++) {
-  const base = 84 + t * 50 + 12;
-  for (let j = 0; j < 3; j++) {
-    const x = buf.readFloatLE(base + j * 12), y = buf.readFloatLE(base + j * 12 + 4), z = buf.readFloatLE(base + j * 12 + 8);
-    const qx = Math.round(x * Q), qy = Math.round(y * Q), qz = Math.round(z * Q);
-    let h = (Math.imul(qx, 73856093) ^ Math.imul(qy, 19349663) ^ Math.imul(qz, 83492791)) & mask;
-    let id;
-    for (;;) {
-      id = table[h];
-      if (id === -1) {
-        id = vertCount++;
-        table[h] = id;
-        qpos[id * 3] = qx; qpos[id * 3 + 1] = qy; qpos[id * 3 + 2] = qz;
-        raw[id * 3] = x; raw[id * 3 + 1] = y; raw[id * 3 + 2] = z;
-        break;
+  const Q = 100; // 座標四捨五入到 0.01 單位，相同就視為同一點
+  const cap = 1 << 26, mask = cap - 1;
+  const table = new Int32Array(cap).fill(-1);
+  const qpos = new Int32Array(triCount * 9);
+  const raw = new Float64Array(triCount * 9); // 原始座標（STL 單位、Z 朝上）
+  let vertCount = 0;
+  const indices = new Uint32Array(triCount * 3);
+  for (let t = 0; t < triCount; t++) {
+    const base = 84 + t * 50 + 12;
+    for (let j = 0; j < 3; j++) {
+      const x = buf.readFloatLE(base + j * 12), y = buf.readFloatLE(base + j * 12 + 4), z = buf.readFloatLE(base + j * 12 + 8);
+      const qx = Math.round(x * Q), qy = Math.round(y * Q), qz = Math.round(z * Q);
+      let h = (Math.imul(qx, 73856093) ^ Math.imul(qy, 19349663) ^ Math.imul(qz, 83492791)) & mask;
+      let id;
+      for (;;) {
+        id = table[h];
+        if (id === -1) {
+          id = vertCount++;
+          table[h] = id;
+          qpos[id * 3] = qx; qpos[id * 3 + 1] = qy; qpos[id * 3 + 2] = qz;
+          raw[id * 3] = x; raw[id * 3 + 1] = y; raw[id * 3 + 2] = z;
+          break;
+        }
+        if (qpos[id * 3] === qx && qpos[id * 3 + 1] === qy && qpos[id * 3 + 2] === qz) break;
+        h = (h + 1) & mask;
       }
-      if (qpos[id * 3] === qx && qpos[id * 3 + 1] === qy && qpos[id * 3 + 2] === qz) break;
-      h = (h + 1) & mask;
+      indices[t * 3 + j] = id;
     }
-    indices[t * 3 + j] = id;
   }
+  return { triCount, vertCount, raw, indices };
 }
+const input = /\.x3d$/i.test(inPath) ? readX3d(inPath) : readStl(inPath);
+const { triCount, vertCount, raw, indices } = input;
+log(`讀入 ${triCount.toLocaleString()} 個三角形` + (input.comps ? `、${input.comps.length} 份元件（去掉重疊的 ${input.dropped} 份）` : ''));
 log(`合併後 ${vertCount.toLocaleString()} 個頂點`);
 
 // ---------- 2. 換成 X3D 座標：公尺、Y 朝上、水平置中、最低點 y = 0 ----------
@@ -128,8 +142,77 @@ for (let t = 0; t < triCount; t++) {
   if (a === b || b === c || a === c) continue;
   const r = find(a);
   let id = pieceOf.get(r);
-  if (id === undefined) { id = pieces.length; pieceOf.set(r, id); pieces.push({ tris: [] }); }
+  if (id === undefined) { id = pieces.length; pieceOf.set(r, id); pieces.push({ tris: [], comp: input.triComp?.[t] }); }
   pieces[id].tris.push(t);
+}
+// ---- 再切一次：互相「碰到」但其實是兩個構件的，切開（只用在 .x3d 輸入，或加 --split） ----
+// 上面只要共用一個頂點就算相連，所以枓放在栱上、栱和栱交叉，會黏成一整組鋪作。
+// 這裡改看「邊」：一個封閉的形狀，每條邊剛好被 2 個三角形共用。
+//   如果一條邊被 3 個以上的三角形共用，代表有兩個構件在這條邊碰在一起 → 不從這種邊連過去。
+// 切完會有一些碎片（兩個構件的接觸面，只有一兩個三角形），併回共用邊最多的那一塊。
+if (input.comps || args.includes('--split')) {
+  const before = pieces.length;
+  const out2 = [];
+  for (const pc of pieces) out2.push(...splitByEdges(pc));
+  pieces.length = 0;
+  for (const pc of out2) pieces.push(pc);
+  log(`切開黏在一起的構件：${before.toLocaleString()} → ${pieces.length.toLocaleString()} 塊`);
+}
+function splitByEdges(pc) {
+  if (pc.tris.length < 60) return [pc]; // 小構件本來就是單獨一塊
+  const n = pc.tris.length;
+  const edges = new Map(); // 邊 "a,b" → 用到它的三角形（pc.tris 裡的第幾個）
+  pc.tris.forEach((t, i) => {
+    for (let j = 0; j < 3; j++) {
+      const a = indices[t * 3 + j], b = indices[t * 3 + (j + 1) % 3];
+      const k = a < b ? `${a},${b}` : `${b},${a}`;
+      (edges.get(k) ?? edges.set(k, []).get(k)).push(i);
+    }
+  });
+  const par = Array.from({ length: n }, (_, i) => i);
+  const root = (a) => { while (par[a] !== a) { par[a] = par[par[a]]; a = par[a]; } return a; };
+  for (const l of edges.values()) if (l.length === 2) par[root(l[0])] = root(l[1]);
+  const chunks = new Map(); // 老大 → 三角形
+  for (let i = 0; i < n; i++) (chunks.get(root(i)) ?? chunks.set(root(i), []).get(root(i))).push(i);
+  // 夠格當構件的：至少 12 個三角形，而且三邊都有 5 公分
+  const big = new Set(), box = new Map();
+  for (const [r, l] of chunks) {
+    const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+    for (const i of l) for (let j = 0; j < 3; j++) for (let a = 0; a < 3; a++) {
+      const c = P[indices[pc.tris[i] * 3 + j] * 3 + a];
+      if (c < mn[a]) mn[a] = c;
+      if (c > mx[a]) mx[a] = c;
+    }
+    box.set(r, [mn, mx]);
+    if (l.length >= 12 && mx.every((v, a) => v - mn[a] >= 0.05)) big.add(r);
+  }
+  if (big.size < 2) return [pc];
+  // 碎片併回：每一輪把「碰得到大塊」的碎片，交給併進去之後外框長大最少的大塊（一樣就比共用邊數）；
+  // 做到沒有變化為止。比外框是因為接觸面同時碰到兩個構件，光看共用邊會併錯邊。
+  /** 把 b 併進 a，外框三邊總共會長大多少（公尺） */
+  const grow = ([amn, amx], [bmn, bmx]) => [0, 1, 2].reduce((s, a) => s + Math.max(0, amn[a] - bmn[a]) + Math.max(0, bmx[a] - amx[a]), 0);
+  const owner = new Map([...big].map((r) => [r, r]));
+  for (let changed = true; changed;) {
+    changed = false;
+    const votes = new Map(); // 碎片 → { 大塊: 票數 }
+    for (const l of edges.values()) {
+      const rs = [...new Set(l.map(root))];
+      for (const f of rs) if (!owner.has(f)) for (const g of rs) if (owner.has(g)) {
+        const v = votes.get(f) ?? votes.set(f, new Map()).get(f);
+        v.set(owner.get(g), (v.get(owner.get(g)) ?? 0) + 1);
+      }
+    }
+    for (const [f, v] of votes) {
+      const [g] = [...v].map(([r, n]) => [r, Math.round(grow(box.get(r), box.get(f)) * 200), n]).sort((a, b) => a[1] - b[1] || b[2] - a[2])[0];
+      // 有 12 個以上三角形、併進去會讓外框長大 2 公分以上：它自己就是一個小構件，不併
+      if (chunks.get(f).length >= 12 && grow(box.get(g), box.get(f)) > 0.02) { big.add(f); owner.set(f, f); } else owner.set(f, g);
+      changed = true;
+    }
+  }
+  const first = [...big][0]; // 只靠一個點碰到、沒有共用邊的碎片：給第一塊
+  const res = new Map([...big].map((r) => [r, { tris: [], comp: pc.comp }]));
+  for (let i = 0; i < n; i++) res.get(owner.get(root(i)) ?? first).tris.push(pc.tris[i]);
+  return [...res.values()];
 }
 // 每一塊：頂點（依第一次出現的順序）、包圍盒
 for (const pc of pieces) {
@@ -470,7 +553,8 @@ for (const pc of pieces) for (const t of pc.tris) {
   const len = Math.hypot(nx, ny, nz);
   if (!len) continue;
   const y = (P[a * 3 + 1] + P[b * 3 + 1] + P[c * 3 + 1]) / 3;
-  if (Math.abs(ny / len) > 0.98 && y < sizeM[1] * 0.3) {
+  // y > 0.02：模型最底面（台基底、地面板）不是地板
+  if (Math.abs(ny / len) > 0.98 && y > 0.02 && y < sizeM[1] * 0.3) {
     const bin = Math.round(y / 0.05);
     floorBins.set(bin, (floorBins.get(bin) ?? 0) + len / 2);
   }
@@ -488,7 +572,8 @@ out.write(`<?xml version="1.0" encoding="UTF-8"?>
 <X3D profile="Immersive" version="3.3">
 <head>
   <meta name="title" content="北科大大樣（拆件${MERGE ? '，同款合併' : ' + 實例化'}）"/>
-  <meta name="source" content="${path.basename(inPath)}，${triCount} 個三角形，${pieces.length} 塊，${protos.length} 個原型"/>
+  <meta name="source" content="${path.basename(inPath)}，${triCount} 個三角形，${pieces.length} 塊，${protos.length} 個原型"/>${CREDIT ? `
+  <meta name="license" content="${CREDIT.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;')}"/>` : ''}
 </head>
 <Scene>
 <Group DEF="dayang">
@@ -575,7 +660,8 @@ function extrusionInfo(pr) {
  */
 function blockInfo(pr) {
   const [L0, M0, S0] = pr.pca;
-  if (!(L0 <= 0.40 && M0 >= L0 * 0.5 && S0 >= 0.08)) return null;
+  const ludou = L0 <= 0.52 && M0 >= L0 * 0.95 && S0 >= 0.17 && S0 <= 0.24; // 櫨枓：正方形，主軸是對角線
+  if (!ludou && !(L0 <= 0.40 && M0 >= L0 * 0.5 && S0 >= 0.08)) return null;
   const Lp = pr.localPts, ref = pr.ref;
   let c4 = 0, s4 = 0;
   for (const t of ref.tris) {
@@ -704,7 +790,7 @@ async function writeMerged() {
     //   大構件 → 固定 1 公分（用比例的話，5 公尺的台階 3% 就是 15 公分，階梯會被壓成斜坡）
     const target = Math.max(36, Math.round((idx.length / 3) * RATIO) * 3);
     const extent = Math.max(...pr.ref.max.map((v, a) => v - pr.ref.min[a]));
-    const maxErr = idx.length / 3 <= 100 ? 0.15 : Math.min(0.03, 0.01 / extent);
+    const maxErr = ERR ? ERR / extent : idx.length / 3 <= 100 ? 0.15 : Math.min(0.03, 0.01 / extent);
     if (target < idx.length) {
       const [simp] = MeshoptSimplifier.simplify(idx, pos, 3, target, maxErr, []);
       if (simp.length >= 3) idx = simp;
@@ -889,7 +975,10 @@ const meta = {
     area: +p.area.toFixed(4),
   })),
   // 每一塊：[原型編號, minX, minY, minZ, maxX, maxY, maxZ]（公尺，X3D 座標）
-  parts: pieces.map((pc) => [pc.proto, ...pc.min.map(r3), ...pc.max.map(r3)]),
+  // 輸入是 .x3d 時，最後多一個數字：屬於哪一份元件（comps 的索引）
+  parts: pieces.map((pc) => [pc.proto, ...pc.min.map(r3), ...pc.max.map(r3), ...(input.comps ? [pc.comp] : [])]),
+  ...(input.comps ? { comps: input.comps } : {}),
+  ...(CREDIT ? { credit: CREDIT } : {}),
   note: MERGE ? '第 0 層：拆件，同款合併成一個網格（已簡化），還沒有構件名稱' : '第 0 層：拆件 + 實例化，還沒有構件名稱',
 };
 fs.writeFileSync(outPath.replace(/\.x3d$/, '.json'), JSON.stringify(meta));

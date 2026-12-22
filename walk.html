@@ -41,6 +41,8 @@
 
           <!-- 外部模型（SketchUp 轉換後的 X3D），選了才載入 -->
           <transform id="extRoot" render="false"></transform>
+          <!-- 公開版大樣（教授網站的 X3D 轉的，可以點選）-->
+          <transform id="openRoot" render="false"></transform>
           <!-- 拆件版（原型 + 擺放位置，可以點選）-->
           <transform id="instRoot" render="false"></transform>
           <!-- 拆件合併版（同款合併成一個網格，比較順，也可以點選）-->
@@ -60,13 +62,20 @@
           <span>來源</span>
           <select id="source">
             <option value="hall">示範殿堂（程式產生）</option>
-            <option value="ext">北科大大樣（STL 簡化測試版）</option>
-            <option value="merged">北科大大樣（拆件合併版，可點選）</option>
-            <option value="inst">北科大大樣（拆件實例版，很慢）</option>
+            <option value="open">北科大大樣（殿七副五，可點選）</option>
+            <option value="merged">【本機】舊版大樣（拆件合併）</option>
+            <option value="ext">【本機】舊版大樣（STL 簡化）</option>
+            <option value="inst">【本機】舊版大樣（拆件實例，很慢）</option>
           </select>
         </label>
         <p class="sub" id="sourceMsg"></p>
-        <!-- 拆件版才有：依類別上色（類別來自 public/models/dayang-groups.json）-->
+        <!-- 公開模型的出處與授權（CC BY-NC-SA 要求標示，也要說明改了什麼）-->
+        <p class="sub" id="openCredit" hidden>
+          模型：國立臺北科技大學，<a href="https://tjhsieh.github.io/yingzaofashi-x3d/" target="_blank" rel="noopener">Yingzao Fashi 營造法式</a>「殿七副五（七間）廈兩頭造」，
+          以 <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/deed.zh-hant" target="_blank" rel="license noopener">CC BY-NC-SA 4.0</a> 授權。
+          本站拆成單一構件、略為簡化並加上色彩與彩畫，改作後的模型沿用相同授權。
+        </p>
+        <!-- 拆件版才有：依類別上色（類別來自 dayang-groups.json）-->
         <div id="colorBox" hidden>
           <label class="field"><span>上色方式</span><select id="colorScheme"></select></label>
           <label class="field"><span>彩畫（栱、昂、方、枓、柱）</span><select id="paintStyle"></select></label>

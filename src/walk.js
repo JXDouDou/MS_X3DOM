@@ -121,10 +121,14 @@ $('speed').addEventListener('input', (e) => {
 // merged：同一支工具加 --merge，同款合併成一個網格（可以點選，比較順）
 // 都是 .x3d（形狀）+ .json（尺寸、地板高度…）
 // ns：inline 的命名空間前綴，DEF 名稱會變成「前綴__名稱」的 id（兩版同時載入時才不會撞名）
+// open  ：教授網站公開的大樣（CC BY-NC-SA），同一支工具加 --merge 轉的；放在 open-models/，會跟著網站公開
+// 其他三個在 models/（不進 Git、不公開），只有自己電腦上看得到
+// groups：類別、名稱、上色方式的檔案（tools/dayang-groups.mjs 產生）
 const EXT = {
+  open: { root: 'openRoot', json: './open-models/dayang-99.json', x3d: './open-models/dayang-99.x3d', groups: './open-models/dayang-99-groups.json', tool: 'tools/stl-to-x3d-inst.mjs --merge', ns: 'do' },
   ext: { root: 'extRoot', json: './models/dayang.json', x3d: './models/dayang.x3d', tool: 'tools/stl-to-x3d.mjs' },
-  inst: { root: 'instRoot', json: './models/dayang-inst.json', x3d: './models/dayang-inst.x3d', tool: 'tools/stl-to-x3d-inst.mjs', ns: 'dy' },
-  merged: { root: 'mergedRoot', json: './models/dayang-merged.json', x3d: './models/dayang-merged.x3d', tool: 'tools/stl-to-x3d-inst.mjs --merge', ns: 'dm' },
+  inst: { root: 'instRoot', json: './models/dayang-inst.json', x3d: './models/dayang-inst.x3d', groups: './models/dayang-groups.json', tool: 'tools/stl-to-x3d-inst.mjs', ns: 'dy' },
+  merged: { root: 'mergedRoot', json: './models/dayang-merged.json', x3d: './models/dayang-merged.x3d', groups: './models/dayang-groups.json', tool: 'tools/stl-to-x3d-inst.mjs --merge', ns: 'dm' },
 };
 const isExt = (src) => src in EXT;
 const isPickable = (src) => !!EXT[src]?.ns; // 拆件版才能點構件
@@ -150,6 +154,7 @@ async function setSource(src) {
   $('model').setAttribute('render', String(src === 'hall'));
   for (const [key, e] of Object.entries(EXT)) $(e.root).setAttribute('render', String(src === key));
   $('sourceMsg').textContent = '';
+  $('openCredit').hidden = src !== 'open'; // 公開模型要標出處和授權
   $('colorBox').hidden = true;
   renderInfo();
   // 「重力」：示範殿堂的台基頂面在 y=0；外部模型用轉換時推測的地板高度
@@ -165,7 +170,7 @@ async function setSource(src) {
       return;
     }
     extMeta[src] = meta;
-    if (isPickable(src)) await loadGroups(meta);
+    if (isPickable(src)) await loadGroups(meta, e.groups);
     walker.state.floorY = meta.floorY;
     const t0 = performance.now();
     $('sourceMsg').textContent = isPickable(src)
@@ -191,25 +196,32 @@ async function setSource(src) {
     };
     $(e.root).appendChild(inline);
   }
+  if (isPickable(src)) useGroups(extMeta[src].groups);
   if (isPickable(src) && groups) { renderLegend(); repaintModel(); }
   walker.goTo(viewpoints().正面, 0);
 }
 
 // ---- 拆件版：類別與上色方式 ----
-// 類別檔 public/models/dayang-groups.json 由 tools/dayang-groups.mjs 自動產生（名稱是推測），可以手改。
+// 類別檔 dayang-groups.json（公開版是 dayang-99-groups.json）由 tools/dayang-groups.mjs 自動產生（名稱是推測），可以手改。
 //   家族（family）：形狀完全一樣的原型（程式判斷）
 //   類別（category）：應該同名、同色的東西（例如各種斜度的瓦）→ 上色方式只要改每個類別的顏色
 let groups = null;
 let schemeKey = 'identify';
 const hexToX3D = (hex) => hex.match(/[0-9a-f]{2}/gi).map((h) => (parseInt(h, 16) / 255).toFixed(3)).join(' ');
-async function loadGroups(meta) {
-  if (!groups) {
-    groups = await fetch('./models/dayang-groups.json').then((r) => r.json()).catch(() => null);
-    if (!groups?.categories) { groups = null; return; }
-    // 上色方式選單
-    for (const [key, s] of Object.entries(groups.schemes)) $('colorScheme').add(new Option(s.name, key));
-    $('colorScheme').value = schemeKey;
-  }
+/** 換成某個模型的類別檔（每個模型的家族編號不同，不能共用），並重建上色方式選單 */
+function useGroups(g) {
+  groups = g;
+  $('colorScheme').replaceChildren();
+  if (!g) return;
+  for (const [key, s] of Object.entries(g.schemes)) $('colorScheme').add(new Option(s.name, key));
+  if (!(schemeKey in g.schemes)) schemeKey = Object.keys(g.schemes)[0];
+  $('colorScheme').value = schemeKey;
+}
+async function loadGroups(meta, url) {
+  const g = await fetch(url).then((r) => r.json()).catch(() => null);
+  meta.groups = g?.categories ? g : null;
+  useGroups(meta.groups);
+  if (!groups) return;
   // 原型編號 → 類別（每個來源各算一次，存在 meta 上）
   const famCat = new Map();
   for (const c of groups.categories) for (const f of c.families) famCat.set(f, c);
@@ -304,11 +316,13 @@ function paintModelColumn(pc, styleId, fenPerM) {
     canvas.height = res.h;
     const g = canvas.getContext('2d');
     g.drawImage(await loadImage(res.url), 0, 0);
-    // 櫍：貼圖最下面 zhi/H 那一段
-    const zh = Math.max(1, Math.round((zhi / H) * res.h));
-    const lotus = await paintZhi({ mesh: { uvSize: [C, zhi] } }, styleId);
-    if (lotus) g.drawImage(await loadImage(lotus), 0, res.h - zh, res.w, zh);
-    else { g.fillStyle = STYLES[styleId].zhi; g.fillRect(0, res.h - zh, res.w, zh); }
+    // 櫍：貼圖最下面 zhi/H 那一段（有些柱子的櫍是分開的另一塊，櫍高 = 0，就不用畫）
+    if (zhi > 0) {
+      const zh = Math.max(1, Math.round((zhi / H) * res.h));
+      const lotus = await paintZhi({ mesh: { uvSize: [C, zhi] } }, styleId);
+      if (lotus) g.drawImage(await loadImage(lotus), 0, res.h - zh, res.w, zh);
+      else { g.fillStyle = STYLES[styleId].zhi; g.fillRect(0, res.h - zh, res.w, zh); }
+    }
     const blob = await new Promise((ok) => canvas.toBlob(ok));
     return URL.createObjectURL(blob);
   })());
@@ -368,10 +382,11 @@ async function repaintModel() {
     else jobs.push(paintOutline(toMesh(pr.paint), styleId, opts).then((r) => r && [p, r.url]));
   });
   $('paintMsg').textContent = `畫彩畫中…（${jobs.length} 種構件）`;
-  const results = await Promise.all(jobs);
+  // 某一種畫失敗時只跳過它（在主控台留訊息），其他的照常上色
+  const results = await Promise.all(jobs.map((j) => j.catch((err) => { console.error('彩畫失敗', err); return null; })));
   if (token !== paintToken) return; // 畫的時候又換了別的，丟掉這次的結果
   for (const r of results) if (r) painted.set(r[0], r[1]);
-  $('paintMsg').textContent = `已畫 ${painted.size} 種構件。其他構件（瓦、黏成一整組的鋪作…）維持類別顏色。`;
+  $('paintMsg').textContent = `已畫 ${painted.size} 種構件。其他構件維持類別顏色。`;
   applyScheme();
 }
 function renderLegend() {
@@ -477,6 +492,10 @@ function renderInstInfo() {
   const cat = m.protoCat?.[p];
   const nm = m.protoName?.[p];
   const cm = (v) => `${(v * 100).toFixed(1)} cm`;
+  // 教授的 X3D 才有：這一塊原本屬於 SketchUp 的哪個元件（例如一整組鋪作）。c701m 的 m 是鏡像的那一份
+  const def = m.comps?.[m.parts[instSel][7]];
+  const compRow = def && !def.startsWith('rest')
+    ? `<tr><th>SketchUp 元件</th><td>${def}，共 ${m.comps.filter((d) => d === def).length} 組</td></tr>` : '';
   // 有精確名稱：多三列（法式條文、實測、材分）
   const nameRows = nm ? `
       <tr><th>法式</th><td>${nm.rule}</td></tr>
@@ -486,7 +505,7 @@ function renderInstInfo() {
     <h3>${nm ? nm.name : cat ? cat.name : `構件 #${instSel}`}</h3>
     <table>${nameRows}
       <tr><th>編號</th><td>構件 #${instSel}${pr.family !== undefined ? `，家族 F${pr.family}` : ''}</td></tr>
-      <tr><th>形狀（原型）</th><td>#${p}，同款 ${pr.count.toLocaleString()} 塊</td></tr>
+      <tr><th>形狀（原型）</th><td>#${p}，同款 ${pr.count.toLocaleString()} 塊</td></tr>${compRow}
       <tr><th>三角形</th><td>${pr.tris.toLocaleString()}</td></tr>
       <tr><th>寬（X）</th><td>${cm(x1 - x0)}</td></tr>
       <tr><th>高（Y）</th><td>${cm(y1 - y0)}</td></tr>
@@ -556,9 +575,17 @@ document.addEventListener('keydown', (e) => {
 });
 
 // ---- 開始 ----
+// 線上網站沒有 models/ 裡的檔案（不公開），選項也一起拿掉；npm run dev 時才留著
+if (!import.meta.env.DEV) {
+  for (const key of Object.keys(EXT)) {
+    if (key === 'open') continue;
+    delete EXT[key];
+    $('source').querySelector(`option[value="${key}"]`).remove();
+  }
+}
 regenerate();
 walker.goTo(viewpoints().正面, 0);
-// 網址加 ?source=ext / merged / inst 就直接開外部模型（例如 walk.html?source=merged）
+// 網址加 ?source=open 就直接開大樣（walk.html?source=open）；ext / merged / inst 只有自己電腦上有
 const srcParam = new URLSearchParams(location.search).get('source');
 if (isExt(srcParam)) {
   $('source').value = srcParam;

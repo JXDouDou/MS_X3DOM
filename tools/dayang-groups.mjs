@@ -27,7 +27,8 @@ const m = JSON.parse(fs.readFileSync(inPath, 'utf8'));
 // ---- 每個家族的特徵：主軸長度（由長到短，公分）、三角形數、塊數、離地高度（中位數） ----
 const fam = new Map();
 m.protos.forEach((p, i) => {
-  if (!fam.has(p.family)) fam.set(p.family, { id: p.family, protos: [], count: 0, tris: p.tris, pca: p.pca.map((v) => v * 100), ys: [] });
+  if (!fam.has(p.family)) fam.set(p.family, { id: p.family, protos: [], count: 0, tris: p.tris, pca: p.pca.map((v) => v * 100), ys: [],
+    fill: p.area / (2 * p.pca[0] * p.pca[1]) }); // fill：表面積佔「長 × 中」兩面的幾成；實心板接近 1，彎折的細桿很小
   const f = fam.get(p.family);
   f.protos.push(i);
   f.count += p.count;
@@ -51,21 +52,31 @@ const RULES = [
   { key: 'zhu', name: '柱（推測）', test: ({ L, M, S, y, col }) => col || (L >= 200 && M >= 25 && M <= 100 && S >= M * 0.85 && y < 1.5) },
   { key: 'base', name: '台基、台階、牆體大塊（推測）', test: ({ y, L }) => y < 0.3 && L >= 50 },
   // 鋪作組：STL 裡一整組枓栱互相黏在一起（共用頂點），拆不開；體積大、三角形多、在枓栱的高度
-  { key: 'puzuo', name: '鋪作組：枓栱黏成一整組（推測）', test: ({ M, S, tris, y }) => tris >= 300 && M >= 30 && S >= 25 && y >= 2.5 && y <= 12 },
-  { key: 'board', name: '板：門窗、牆板、望板（推測）', test: ({ L, M, S }) => S <= 13 && M >= 40 && L >= 80 },
-  { key: 'dou', name: '枓（推測）', test: ({ L, M, S }) => L <= 40 && M >= L * 0.5 && S >= 8 },
+  { key: 'puzuo', name: '鋪作組：枓栱黏成一整組（推測）', test: ({ L, M, S, tris, y }) => tris >= 300 && L <= 450 && L < M * 4 && M >= 30 && S >= 25 && y >= 2.5 && y <= 12 },
+  { key: 'board', name: '板：門窗、牆板、望板（推測）', test: ({ L, M, S, fill }) => S <= 13 && M >= 40 && L >= 80 && fill >= 0.2 },
+  // 後半的條件：櫨枓（32×32×20，主軸是對角線 45 公分；角櫨枓 36×36×20，51 公分）
+  { key: 'dou', name: '枓（推測）', test: ({ L, M, S }) => (L <= 40 && M >= L * 0.5 && S >= 8) || (L <= 52 && M >= L * 0.95 && S >= 17 && S <= 24) },
   // 栱厚 10 分°（小一等材約 9）：厚度 6～7 公分的細長條是椽、飛子之類，讓給下面的「長條桿件」
   { key: 'gong', name: '栱、昂、耍頭（推測）', test: ({ L, M, S, tris }) => L > 40 && L <= 180 && M >= 8 && M <= 30 && S >= 8.5 && tris >= 40 },
-  { key: 'long', name: '長條桿件：椽、飛子、方（推測）', test: ({ L, M }) => L >= 80 && L >= M * 4 },
+  // 後半的條件：脊兩側連成人字形的椽，外框很寬但其實是細桿
+  { key: 'long', name: '長條桿件：椽、飛子、方、梁（推測）', test: ({ L, M, S, fill }) => L >= 80 && (L >= M * 4 || (S <= 13 && fill < 0.2)) },
   { key: 'roof', name: '屋頂大面（推測）', test: ({ y, L }) => y >= 6 && L >= 300 },
   { key: 'other', name: '未分類', test: () => true },
 ];
 const cats = RULES.map((r) => ({ key: r.key, name: r.name, families: [], count: 0 }));
 for (const f of fam.values()) {
   const [L, M, S] = f.pca;
-  const i = RULES.findIndex((r) => r.test({ L, M, S, tris: f.tris, y: f.y, count: f.count, col: !!f.col }));
+  const i = RULES.findIndex((r) => r.test({ L, M, S, tris: f.tris, y: f.y, count: f.count, col: !!f.col, fill: f.fill }));
   cats[i].families.push(f.id);
   cats[i].count += f.count;
+}
+
+// 瓦一定是成千上萬片；只有幾十塊的話，是剛好差不多大的別種構件（例如沒有鋪瓦的模型）
+const wa = cats.find((c) => c.key === 'wa');
+if (wa.count < 200) {
+  const other = cats.find((c) => c.key === 'other');
+  other.families.push(...wa.families); other.count += wa.count;
+  wa.families = []; wa.count = 0;
 }
 
 // =============================================================
@@ -74,12 +85,12 @@ for (const f of fam.values()) {
 // 枓：比 長、廣、高（轉換器量的兩個方向的側面輪廓 paint4）
 // 栱：比 長、廣（高）、厚，再比兩頭「卷殺」的瓣數和每瓣長 —— 同樣 62 分°長的泥道栱、瓜子栱
 //     只差在每瓣長三分半或四分；同樣 72 分°的華栱、令栱差在四瓣或五瓣（華栱還是足材）
-// 材分：模型裡有兩種大小，殿身 1 公分／分°，最外圈低處那一圈約 0.907（「副階減殿身一等」？）
-//   ⚠ 0.907 是從散枓、瓜子栱實測反推的，二等→三等材（8.25→7.5 寸）剛好 0.909
+// 材分：模型裡有兩種大小，殿身 1 公分／分°，最外圈低處那一圈 0.909（「副階減殿身一等」？）
+//   0.909 是教授的 X3D 檔裡副階元件直接寫的縮放（舊的 STL 實測反推是 0.907），二等→三等材（8.25→7.5 寸）也是 0.909
 // =============================================================
 const SCALES = [
   { s: 1, name: '殿身材分' },
-  { s: 0.907, name: '小一等材分（最外圈，推測是副階）' },
+  { s: 0.909, name: '小一等材分（最外圈，推測是副階）' },
 ];
 const DOU = [
   { key: 'ludou', name: '櫨枓', L: 32, W: 32, H: 20, rule: '「長廣各三十二分……高二十分」' },
