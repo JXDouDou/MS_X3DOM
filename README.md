@@ -62,10 +62,12 @@ streamlit run tools/outfit_test_py/suo_curve_app.py
 
 ```bash
 node tools/stl-to-x3d-inst.mjs raw/prof_99_001/99_001.x3d public/open-models/dayang-99.x3d --merge --ratio 0.1 --err 0.004 --credit "模型：國立臺北科技大學，https://tjhsieh.github.io/yingzaofashi-x3d/ 的 99_001「殿七副五（七間）廈兩頭造」，CC BY-NC-SA 4.0；本檔經拆件、合併、簡化與加上貼圖座標"
-node tools/dayang-groups.mjs public/open-models/dayang-99.json public/open-models/dayang-99-groups.json
+node tools/dayang-groups.mjs public/open-models/dayang-99.json public/open-models/dayang-99-groups.json --labels tools/dayang-99-labels.json
 ```
 
 打開 `walk.html?source=open`。輸入是 `.x3d` 時，轉換器會多做兩件事：記住每塊屬於哪個 SketchUp 元件；把互相碰到的構件切開（看共用的「邊」），所以鋪作可以拆成單一的枓、栱。`--err 0.004` 是簡化時最多偏離原形 4 公釐。
+
+`tools/dayang-99-labels.json` 是**人工標註**：自動比對叫不出名字的構件（椽、飛子、下昂、闌額…），對照教授網站的單件樣本（圖樣 1～25）逐一認出來，每筆都寫了法式條文和判斷依據。要改名稱就改這份再重跑上面第二行，不會被覆蓋。家族編號旁邊的 `size` 是核對用的：模型重新轉換後對不上，會警告並跳過。
 
 ## 轉換 SketchUp 匯出的 STL（舊版大樣，只在本機）
 

@@ -403,16 +403,17 @@ function renderLegend() {
     for (const q of m.parts) {
       const nm = m.protoName[q[0]];
       if (!nm) continue;
-      const e = byName.get(nm.key) ?? { name: nm.name, n: 0, small: 0 };
+      // 圖例只寫主要名稱，括號裡的補充（例如「推測」）點構件時才看
+      const e = byName.get(nm.key) ?? { name: nm.key === 'gong-unsure' ? nm.name : nm.name.replace(/（.*）$/, ''), n: 0, small: 0 };
       e.n++;
       if (nm.scale !== 1) e.small++;
       byName.set(nm.key, e);
     }
     const named = [...byName.values()].reduce((a, e) => a + e.n, 0);
-    $('legend').innerHTML = [...byName.entries()]
+    $('legend').innerHTML = [...byName.entries()].sort((a, b) => b[1].n - a[1].n) // 多的排前面
       .map(([k, e]) => `<li><i style="background:${scheme.nameColors[k]}"></i><span>${e.name}${e.small ? `（含小一等 ${e.small}）` : ''}</span><em>${e.n.toLocaleString()}</em></li>`)
       .join('')
-      + `<li><i style="background:${Object.values(colors)[0]}"></i><span>其他（沒對上法式尺寸，或不是枓栱）</span><em>${(m.parts.length - named).toLocaleString()}</em></li>`;
+      + `<li><i style="background:${Object.values(colors)[0]}"></i><span>其他（還沒有名稱）</span><em>${(m.parts.length - named).toLocaleString()}</em></li>`;
     $('colorBox').hidden = false;
     return;
   }
@@ -500,7 +501,8 @@ function renderInstInfo() {
   const nameRows = nm ? `
       <tr><th>法式</th><td>${nm.rule}</td></tr>
       <tr><th>實測</th><td>${nm.measured}</td></tr>
-      <tr><th>材分</th><td>${nm.scaleName}（1 分° ≈ ${nm.scale} cm）</td></tr>` : '';
+      <tr><th>材分</th><td>${nm.scaleName}（1 分° ≈ ${nm.scale} cm）</td></tr>${nm.basis ? `
+      <tr><th>判斷依據</th><td>${nm.basis}</td></tr>` : ''}` : ''; // basis：人工標註（tools/dayang-99-labels.json）才有
   $('info').innerHTML = `
     <h3>${nm ? nm.name : cat ? cat.name : `構件 #${instSel}`}</h3>
     <table>${nameRows}
@@ -512,7 +514,7 @@ function renderInstInfo() {
       <tr><th>深（Z）</th><td>${cm(z1 - z0)}</td></tr>
       <tr><th>底部離地</th><td>${cm(y0 - m.floorY)}</td></tr>
     </table>
-    <p class="note">${nm ? '名稱是對照《營造法式》卷四的尺寸和卷殺瓣數比出來的。' : cat ? '類別是程式依尺寸猜的，標（推測）的都還要確認。' : '還沒有類別：先跑 tools/dayang-groups.mjs。'}寬高深是外框（包圍盒）。</p>`;
+    <p class="note">${nm?.basis ? '名稱是看外形、尺寸、位置，對照教授網站的單件樣本標的，不是模型檔裡原本寫的。' : nm ? '名稱是對照《營造法式》卷四的尺寸和卷殺瓣數比出來的。' : cat ? '類別是程式依尺寸猜的，標（推測）的都還要確認。' : '還沒有類別：先跑 tools/dayang-groups.mjs。'}寬高深是外框（包圍盒）。</p>`;
 }
 $('source').addEventListener('change', (e) => setSource(e.target.value));
 

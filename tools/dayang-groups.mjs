@@ -13,7 +13,8 @@
 //   - 改 name：確認後把「（推測）」拿掉
 //   - 把某個家族編號從一個類別的 families 搬到另一個
 //   - 改 schemes 裡的顏色：漫遊頁的「上色方式」就是讀這裡
-// 注意：重新跑這支會覆蓋手改的內容，改之前先備份（或之後改成只補新家族）。
+// 注意：重新跑這支會覆蓋手改的內容。要留住人工標的名稱，寫在另一個標註檔，用 --labels 套上去：
+//   node tools/dayang-groups.mjs public/open-models/dayang-99.json public/open-models/dayang-99-groups.json --labels tools/dayang-99-labels.json
 // =============================================================
 import fs from 'node:fs';
 
@@ -23,6 +24,8 @@ if (!inPath || !outPath) {
   process.exit(1);
 }
 const m = JSON.parse(fs.readFileSync(inPath, 'utf8'));
+const li = process.argv.indexOf('--labels');
+const manual = li >= 0 ? JSON.parse(fs.readFileSync(process.argv[li + 1], 'utf8')) : null; // 人工標註（可省略）
 
 // ---- 每個家族的特徵：主軸長度（由長到短，公分）、三角形數、塊數、離地高度（中位數） ----
 const fam = new Map();
@@ -191,6 +194,31 @@ for (const [fid, p] of famDims) {
   }
 }
 
+// ---- 人工標註：蓋在自動猜的結果上面（名稱、類別） ----
+// 家族編號是轉換時依序編的，模型重新轉換後可能會變，所以先核對尺寸，差超過 0.5 公分就不套用
+let applied = 0;
+for (const l of manual?.labels ?? []) {
+  for (const f of l.families) {
+    const p = famDims.get(f.id);
+    if (!p || p.pca.some((v, i) => Math.abs(v * 100 - f.size[i]) > 0.5)) {
+      console.warn(`⚠ 標註「${l.name}」的家族 F${f.id} 尺寸對不上，跳過（模型重新轉換過？）`);
+      continue;
+    }
+    names[f.id] = {
+      key: l.key, name: l.name, scale: f.scale, scaleName: SCALES.find((s) => s.s === f.scale).name,
+      measured: `主軸 ${f.size.join(' × ')} cm`, rule: l.rule, basis: l.basis,
+    };
+    for (const c of cats) {
+      const i = c.families.indexOf(f.id);
+      if (i >= 0) { c.families.splice(i, 1); c.count -= fam.get(f.id).count; }
+    }
+    const to = cats.find((c) => c.key === l.cat);
+    to.families.push(f.id); to.count += fam.get(f.id).count;
+    applied++;
+  }
+}
+if (manual) console.log(`套用人工標註：${applied} 個家族`);
+
 // ---- 上色方式：類別 key → 顏色 ----
 // identify：辨識用，每類一個差很多的顏色
 // danfen：示意的丹粉刷飾風格（柱、方、栱用朱，瓦灰、台基石色）⚠ 只是示意，不是依原文
@@ -199,6 +227,7 @@ const NAME_COLORS = {
   ludou: '#6c3483', jiaoludou: '#4a235a', jiaohudou: '#e67e22', qixindou: '#f1c40f', sandou: '#3498db',
   huagong: '#c0392b', nidaogong: '#16a085', guazigong: '#2ecc71', linggong: '#e84393', mangong: '#a04000',
   'gong-unsure': '#7f8c8d',
+  ...Object.fromEntries((manual?.labels ?? []).map((l) => [l.key, l.color])), // 標註檔自己帶顏色
 };
 const schemes = {
   plain: { name: '單色', colors: Object.fromEntries(RULES.map((r) => [r.key, '#94785f'])) },
@@ -217,7 +246,7 @@ const schemes = {
     },
   },
   byName: {
-    name: '依構件名稱（枓栱，對照法式尺寸）',
+    name: manual ? '依構件名稱（對照法式尺寸與樣本）' : '依構件名稱（枓栱，對照法式尺寸）',
     colors: Object.fromEntries(RULES.map((r) => [r.key, '#d8d2c8'])),
     nameColors: NAME_COLORS,
   },
