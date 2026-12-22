@@ -244,6 +244,20 @@ function protoColor(p) {
   return hexToX3D(protoHex(p));
 }
 /**
+ * 讓「共用同一張貼圖的每個 Shape」都會更新貼圖。
+ * 為什麼需要：同款太多時，轉換器會切成好幾個 Shape（例如散枓切成 7 個），共用一張 ImageTexture。
+ *   換貼圖時 x3dom 會替每個 Shape 立一個「要更新」的旗標（_dirty.texture），
+ *   但更新完第一個 Shape，就呼叫 validateGLObject() 把「全部」的旗標清掉，後面的就停在舊貼圖。
+ * 作法：把這張貼圖的 validateGLObject 換成「只要求重畫、不清旗標」。
+ *   每個 Shape 更新完會自己清自己的旗標，所以不會一直重複更新。
+ * ⚠ _x3domNode、validateGLObject 是 x3dom 1.8.3 的內部功能，升級 x3dom 時要再檢查。
+ */
+function keepSharedTextureDirty(tex) {
+  const node = tex._x3domNode;
+  if (!node) return;
+  node.validateGLObject = function () { this._nameSpace.doc.needRender = true; };
+}
+/**
  * 依目前的上色方式（和彩畫），替每個原型上色。
  *   沒有貼圖的原型：改材質的 diffuseColor
  *   有貼圖的原型（擠出形狀，轉換時就寫好 ImageTexture）：貼圖會蓋過材質色，
@@ -257,7 +271,10 @@ function applyScheme() {
     const tex = (pr.paint || pr.paint4 || pr.paintCol) && document.getElementById(`${ns}__t${p}`);
     if (tex) {
       const url = painted.get(p) ?? solidTexture(protoHex(p));
-      if (tex.getAttribute('url') !== `"${url}"`) tex.setAttribute('url', `"${url}"`);
+      if (tex.getAttribute('url') !== `"${url}"`) {
+        keepSharedTextureDirty(tex); // 要在換網址之前
+        tex.setAttribute('url', `"${url}"`);
+      }
     } else {
       setProtoColor(p, protoColor(p));
     }
