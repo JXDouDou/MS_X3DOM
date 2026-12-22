@@ -65,7 +65,7 @@ node tools/stl-to-x3d-inst.mjs raw/prof_99_001/99_001.x3d public/open-models/day
 node tools/dayang-groups.mjs public/open-models/dayang-99.json public/open-models/dayang-99-groups.json --labels tools/dayang-99-labels.json
 ```
 
-打開 `walk.html?source=open`。輸入是 `.x3d` 時，轉換器會多做兩件事：記住每塊屬於哪個 SketchUp 元件；把互相碰到的構件切開（看共用的「邊」），所以鋪作可以拆成單一的枓、栱。`--err 0.004` 是簡化時最多偏離原形 4 公釐。
+打開 `walk.html?source=open`。輸入是 `.x3d` 時，轉換器會多做兩件事：記住每塊屬於哪個 SketchUp 元件；把互相碰到的構件切開（看共用的「邊」），所以鋪作可以拆成單一的枓、栱。`--err 0.004` 是簡化時最多偏離原形 4 公釐。彩畫要用的正面輪廓也在這一步找：先看頂點（`extrusionInfo`），找不到再改看剪影（`plateInfo`，給有栱眼的華栱、慢栱和下昂用）；好幾個構件黏成一塊的會跳過，維持單色。
 
 `tools/dayang-99-labels.json` 是**人工標註**：自動比對叫不出名字的構件（椽、飛子、下昂、闌額…），對照教授網站的單件樣本（圖樣 1～25）逐一認出來，每筆都寫了法式條文和判斷依據。要改名稱就改這份再重跑上面第二行，不會被覆蓋。家族編號旁邊的 `size` 是核對用的：模型重新轉換後對不上，會警告並跳過。
 

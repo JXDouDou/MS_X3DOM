@@ -650,6 +650,154 @@ function extrusionInfo(pr) {
 }
 
 /**
+ * 第二種找輪廓的方法：extrusionInfo 找不到時才用（有栱眼的華栱、慢栱，和下昂）。
+ * extrusionInfo 看「頂點」有沒有落在正反兩面，遇到兩種情況會失敗：
+ *   1. 側面刻了栱眼：凹下去 1 公分的那一面也有很多頂點，正反面的頂點就不到 60%
+ *   2. 形狀不對稱：主軸分析算出的厚度方向會歪幾度，正面對不齊
+ * 這裡改看「面積」和「剪影」：
+ *   1. 厚度方向 = 最多面積朝向的方向（不受頂點分布影響）
+ *   2. 輪廓 = 正反面投影成剪影，再描外框（凹下去的面也在剪影裡，栱眼不會變成缺口）
+ * 回傳格式和 extrusionInfo 相同；不是單純的平板就回傳 null。
+ */
+function plateInfo(pr) {
+  const L = pr.localPts, ref = pr.ref;
+  const dot = (p, e) => p[0] * e[0] + p[1] * e[1] + p[2] * e[2];
+  const unit = (v) => { const l = Math.hypot(...v) || 1; return v.map((x) => x / l); };
+  const cross = (u, w) => [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+  // 每個三角形的頂點、法向量（朝哪裡）、面積
+  const faces = [];
+  for (const t of ref.tris) {
+    const v = [0, 1, 2].map((j) => ref.local.get(indices[t * 3 + j]));
+    const [a, b, c] = v.map((i) => L[i]);
+    const n = cross([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+    const len = Math.hypot(...n);
+    if (len) faces.push({ v, n: n.map((x) => x / len), area: len / 2 });
+  }
+  /** 在 guess 附近（25° 內），找「最多面積朝向它」的方向 */
+  const dominant = (guess, list) => {
+    let best = null, area = 0;
+    for (const f of list) {
+      if (Math.abs(dot(f.n, guess)) < 0.9) continue;
+      let sum = 0;
+      const dir = [0, 0, 0];
+      for (const g of list) {
+        const d = dot(g.n, f.n);
+        if (Math.abs(d) < 0.9995) continue; // 差不到 2° 的才算同一個方向（正面、反面都算）
+        sum += g.area;
+        for (let k = 0; k < 3; k++) dir[k] += Math.sign(d) * g.n[k] * g.area;
+      }
+      if (sum > area) { area = sum; best = unit(dir); }
+    }
+    return { dir: best, area };
+  };
+  // ---- 1. 方向：e3 = 厚度，e2 = 構件的「高」，e1 = 長 ----
+  const total = faces.reduce((s, f) => s + f.area, 0);
+  const cap = dominant(pr.axes[2], faces);
+  const e3 = cap.dir;
+  if (!e3 || cap.area < 0.45 * total) return null; // 正反面不到總面積的 45%：不是平板（椽、月梁…）
+  let e2 = dominant(pr.axes[1], faces.filter((f) => Math.abs(dot(f.n, e3)) < 0.1)).dir ?? pr.axes[1];
+  const lean = dot(e2, e3);
+  e2 = unit(e2.map((x, k) => x - lean * e3[k])); // 修成和 e3 垂直
+  if (e2[1] < 0) e2 = e2.map((x) => -x);          // 朝上，華文才不會上下顛倒
+  const e1 = cross(e2, e3);
+
+  // ---- 2. 剪影：正反面的三角形投影到平面，塗在 1 公釐的格子上 ----
+  const Q = L.map((p) => [dot(p, e1), dot(p, e2)]);
+  const CELL = 0.001, PAD = 4;
+  const range = (k) => Q.reduce(([lo, hi], q) => [Math.min(lo, q[k]), Math.max(hi, q[k])], [Infinity, -Infinity]);
+  const [x0, x1] = range(0), [y0, y1] = range(1);
+  const ox = x0 - PAD * CELL, oy = y0 - PAD * CELL;
+  const W = Math.ceil((x1 - ox) / CELL) + PAD, H = Math.ceil((y1 - oy) / CELL) + PAD;
+  let grid = new Uint8Array(W * H);
+  for (const f of faces) {
+    if (Math.abs(dot(f.n, e3)) < 0.95) continue;
+    const t = f.v.map((i) => [(Q[i][0] - ox) / CELL, (Q[i][1] - oy) / CELL]);
+    const ys = t.map((p) => p[1]);
+    // 一列一列塗：找這一列和三角形三邊的交點，中間塗滿
+    for (let y = Math.ceil(Math.min(...ys) - 0.5); y <= Math.max(...ys) - 0.5; y++) {
+      const xs = [];
+      for (let j = 0; j < 3; j++) {
+        const [ax, ay] = t[j], [bx, by] = t[(j + 1) % 3];
+        if ((ay > y + 0.5) !== (by > y + 0.5)) xs.push(ax + ((y + 0.5 - ay) * (bx - ax)) / (by - ay));
+      }
+      if (xs.length < 2) continue;
+      for (let x = Math.ceil(Math.min(...xs) - 0.5); x <= Math.max(...xs) - 0.5; x++) grid[y * W + x] = 1;
+    }
+  }
+  // 補 2 公釐以內的細縫：先往外長一格，再縮回一格
+  const spread = (src, val) => {
+    const d = src.slice();
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+      const i = y * W + x;
+      if (src[i] !== val && (src[i - 1] === val || src[i + 1] === val || src[i - W] === val || src[i + W] === val)) d[i] = val;
+    }
+    return d;
+  };
+  grid = spread(spread(grid, 1), 0);
+
+  // ---- 3. 描外框：每個塗滿的格子，旁邊是空的那一側就是邊界；接成一圈一圈，取最大圈 ----
+  const next = new Map(); // 格點 → 下一個格點（逆時針）
+  const link = (xa, ya, xb, yb) => {
+    const a = ya * (W + 1) + xa, b = yb * (W + 1) + xb;
+    (next.get(a) ?? next.set(a, []).get(a)).push(b);
+  };
+  let filled = 0;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    if (!grid[y * W + x]) continue;
+    filled++;
+    if (!grid[(y - 1) * W + x]) link(x, y, x + 1, y);
+    if (!grid[y * W + x + 1]) link(x + 1, y, x + 1, y + 1);
+    if (!grid[(y + 1) * W + x]) link(x + 1, y + 1, x, y + 1);
+    if (!grid[y * W + x - 1]) link(x, y + 1, x, y);
+  }
+  const silhouette = filled * CELL * CELL; // 剪影面積（平方公尺）
+  // 正反面加起來應該剛好是剪影的兩倍；差很多代表面是破的，或好幾層疊在一起
+  const cover = cap.area / 2 / silhouette;
+  if (cover < 0.85 || cover > 1.2) return null;
+  const areaOf = (pts) => pts.reduce((a, [x, y], i) => { const [u, v] = pts[(i + 1) % pts.length]; return a + x * v - u * y; }, 0) / 2;
+  let ring = null, ringArea = 0;
+  for (const start of next.keys()) while (next.get(start).length) {
+    const loop = [];
+    let cur = start;
+    do {
+      loop.push([ox + (cur % (W + 1)) * CELL, oy + Math.floor(cur / (W + 1)) * CELL]);
+      cur = next.get(cur).pop();
+    } while (cur !== start);
+    const a = areaOf(loop);
+    if (a > ringArea) { ringArea = a; ring = loop; }
+  }
+  if (!ring) return null;
+
+  // ---- 4. 格子邊界是鋸齒狀的，簡化成少數幾個轉角（Douglas-Peucker：離直線不到 1.5 公釐的點拿掉） ----
+  const simplify = (p) => {
+    const a = p[0], b = p.at(-1), dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy);
+    let worst = 0, k = 0;
+    for (let i = 1; i < p.length - 1; i++) {
+      const d = len ? Math.abs((p[i][0] - a[0]) * dy - (p[i][1] - a[1]) * dx) / len : Math.hypot(p[i][0] - a[0], p[i][1] - a[1]);
+      if (d > worst) { worst = d; k = i; }
+    }
+    return worst > 0.0015 ? [...simplify(p.slice(0, k + 1)).slice(0, -1), ...simplify(p.slice(k))] : [a, b];
+  };
+  // 一圈沒有頭尾，先從離起點最遠的地方切成兩段再簡化
+  const away = (p) => Math.hypot(p[0] - ring[0][0], p[1] - ring[0][1]);
+  const far = ring.reduce((m, p, i) => (away(p) > away(ring[m]) ? i : m), 0);
+  let pts = [...simplify(ring.slice(0, far + 1)).slice(0, -1), ...simplify([...ring.slice(far), ring[0]]).slice(0, -1)];
+  // 吸附到 4 公釐內最近的真正頂點，去掉格子造成的誤差
+  pts = pts.map((p) => {
+    let hit = p, near = 0.004;
+    for (const q of Q) { const d = Math.hypot(q[0] - p[0], q[1] - p[1]); if (d < near) { near = d; hit = q; } }
+    return hit;
+  });
+  pts = pts.filter((p, i) => { const q = pts[(i + 1) % pts.length]; return Math.hypot(p[0] - q[0], p[1] - q[1]) > 1e-4; });
+  const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+  const minX = Math.min(...xs), minY = Math.min(...ys);
+  const w = Math.max(...xs) - minX, h = Math.max(...ys) - minY;
+  // 輪廓只佔外框不到六成：好幾個構件黏成一塊（例如帶著一串華頭子的下昂），畫了緣道會繞錯，不畫
+  if (areaOf(pts) < 0.6 * w * h) return null;
+  return { e1, e2, e3, minX, minY, w, h, outline: pts.map(([x, y]) => [+x.toFixed(4), +y.toFixed(4)]) };
+}
+
+/**
  * 枓之類的小方塊（尺寸門檻和 tools/dayang-groups.mjs 的「枓」規則相同，改的話兩邊一起改）。
  * 枓不是擠出形狀（下半部「欹」斜收），改成像彩畫鋪作頁一樣：前後面一張、左右面一張。
  *   1. 方向：直立面的法向量角度，用「4 倍角」平均（90° 一圈的方向才平均得起來），得到枓的方正方向 a、b
@@ -808,7 +956,7 @@ async function writeMerged() {
     const dot = (p, e) => p[0] * e[0] + p[1] * e[1] + p[2] * e[2];
     const col = columnInfo(pr);
     const blk = col ? null : blockInfo(pr);
-    const ex = col || blk ? null : extrusionInfo(pr);
+    const ex = col || blk ? null : extrusionInfo(pr) ?? plateInfo(pr); // 第一種方法找不到，才用第二種
     pr.paint = ex;
     pr.paint4 = blk;
     pr.paintCol = col;
