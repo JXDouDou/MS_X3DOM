@@ -57,8 +57,9 @@ const RULES = [
   // 鋪作組：STL 裡一整組枓栱互相黏在一起（共用頂點），拆不開；體積大、三角形多、在枓栱的高度
   { key: 'puzuo', name: '鋪作組：枓栱黏成一整組（推測）', test: ({ L, M, S, tris, y }) => tris >= 300 && L <= 450 && L < M * 4 && M >= 30 && S >= 25 && y >= 2.5 && y <= 12 },
   { key: 'board', name: '板：門窗、牆板、望板（推測）', test: ({ L, M, S, fill }) => S <= 13 && M >= 40 && L >= 80 && fill >= 0.2 },
+  // 中間的條件：平盤枓（沒有枓耳，厚只有 5.5～6.3 公分，但接近正方形）
   // 後半的條件：櫨枓（32×32×20，主軸是對角線 45 公分；角櫨枓 36×36×20，51 公分）
-  { key: 'dou', name: '枓（推測）', test: ({ L, M, S }) => (L <= 40 && M >= L * 0.5 && S >= 8) || (L <= 52 && M >= L * 0.95 && S >= 17 && S <= 24) },
+  { key: 'dou', name: '枓（推測）', test: ({ L, M, S }) => (L <= 40 && M >= L * 0.5 && S >= 8) || (L <= 40 && M >= L * 0.9 && S >= 5) || (L <= 52 && M >= L * 0.95 && S >= 17 && S <= 24) },
   // 栱厚 10 分°（小一等材約 9）：厚度 6～7 公分的細長條是椽、飛子之類，讓給下面的「長條桿件」
   { key: 'gong', name: '栱、昂、耍頭（推測）', test: ({ L, M, S, tris }) => L > 40 && L <= 180 && M >= 8 && M <= 33 && S >= 8.5 && tris >= 36 },
   // 後半的條件：脊兩側連成人字形的椽，外框很寬但其實是細桿
@@ -258,7 +259,8 @@ const out = {
   // → 這個模型是用「1 分° = 1 公分」建的。彩畫的色帶寬度（分°）就用這個換算
   fenPerM: 100,
   // 哪些類別要畫彩畫，以及用哪一種緣道寬度（caihua.js 的 kind：枓栱類 dougong、樑額類 liang）
-  paint: { gong: 'dougong', dou: 'dougong', long: 'liang' },
+  // other：駝峯、鋪作裡還沒分類的小料、寶瓶（卷十四把駝峯列在「枓栱之類」）
+  paint: { gong: 'dougong', dou: 'dougong', long: 'liang', other: 'dougong' },
   // 精確名稱（家族編號 → 名稱、材分、實測、法式條文）。漫遊頁的構件資訊和「依構件名稱」上色用
   names,
   categories: cats.map(({ key, name, families }) => ({ key, name, families: families.sort((a, b) => a - b) })),

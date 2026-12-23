@@ -155,7 +155,8 @@ if (input.comps || args.includes('--split')) {
   const out2 = [];
   for (const pc of pieces) out2.push(...splitByEdges(pc));
   pieces.length = 0;
-  for (const pc of out2) pieces.push(pc);
+  // 薄長板排到最後面，其他構件的編號才不會跟著移動
+  for (const pc of [...out2.filter((q) => !q.late), ...out2.filter((q) => q.late)]) pieces.push(pc);
   log(`切開黏在一起的構件：${before.toLocaleString()} → ${pieces.length.toLocaleString()} 塊`);
 }
 function splitByEdges(pc) {
@@ -191,7 +192,23 @@ function splitByEdges(pc) {
   // 做到沒有變化為止。比外框是因為接觸面同時碰到兩個構件，光看共用邊會併錯邊。
   /** 把 b 併進 a，外框三邊總共會長大多少（公尺） */
   const grow = ([amn, amx], [bmn, bmx]) => [0, 1, 2].reduce((s, a) => s + Math.max(0, amn[a] - bmn[a]) + Math.max(0, bmx[a] - amx[a]), 0);
+  // 薄長板（厚 1.5～5 公分、長 50 公分以上）：不到 5 公分厚，上面沒算成構件。
+  // 但它如果從碰到的每個大塊都伸出去 30 公分以上，就是另一片板（例如插在交互枓口裡的那片），不能當碎片併回
+  const late = new Set();
+  for (const [r, l] of chunks) {
+    const [mn, mx] = box.get(r), d = mx.map((v, a) => v - mn[a]);
+    if (big.has(r) || l.length < 6 || Math.min(...d) < 0.015 || Math.min(...d) >= 0.05 || Math.max(...d) < 0.5) continue;
+    const touch = new Set();
+    for (const e of edges.values()) { const rs = e.map(root); if (rs.includes(r)) for (const g of rs) if (big.has(g)) touch.add(g); }
+    if ([...touch].every((g) => grow(box.get(g), box.get(r)) > 0.3)) late.add(r);
+  }
+  for (const r of late) big.add(r);
   const owner = new Map([...big].map((r) => [r, r]));
+  // 板子的側面在原檔有時和板子沒有共用邊，下面看邊會找不到：落在板子外框裡、長 30 公分以上的碎片直接歸板子
+  for (const r of late) for (const f of chunks.keys()) {
+    const [mn, mx] = box.get(f);
+    if (!owner.has(f) && Math.max(...mx.map((v, a) => v - mn[a])) > 0.3 && grow(box.get(r), box.get(f)) < 0.002) owner.set(f, r);
+  }
   for (let changed = true; changed;) {
     changed = false;
     const votes = new Map(); // 碎片 → { 大塊: 票數 }
@@ -210,7 +227,7 @@ function splitByEdges(pc) {
     }
   }
   const first = [...big][0]; // 只靠一個點碰到、沒有共用邊的碎片：給第一塊
-  const res = new Map([...big].map((r) => [r, { tris: [], comp: pc.comp }]));
+  const res = new Map([...big].map((r) => [r, { tris: [], comp: pc.comp, late: late.has(r) }]));
   for (let i = 0; i < n; i++) res.get(owner.get(root(i)) ?? first).tris.push(pc.tris[i]);
   return [...res.values()];
 }
@@ -872,7 +889,7 @@ function extrusionInfo(pr) {
  *   2. 輪廓 = 正反面投影成剪影，再描外框（凹下去的面也在剪影裡，栱眼不會變成缺口）
  * 回傳格式和 extrusionInfo 相同；不是單純的平板就回傳 null。
  */
-function plateInfo(pr) {
+function plateInfo(pr, beam = false) {
   const L = pr.localPts, ref = pr.ref;
   const dot = (p, e) => p[0] * e[0] + p[1] * e[1] + p[2] * e[2];
   const unit = (v) => { const l = Math.hypot(...v) || 1; return v.map((x) => x / l); };
@@ -909,9 +926,29 @@ function plateInfo(pr) {
   // 截面接近正方形時，主軸會歪到對角線上（差 45°），附近一個面都沒有：改用整塊面積最多的方向
   const tilted = !cap.dir;
   if (tilted) cap = faces.reduce((m, f) => { const d = dominant(f.n, faces); return d.area > m.area ? d : m; }, cap);
+  if (beam) {
+    // 方料（額、梁、連檐…）：正面 = 和長向垂直、比較「直立」的那一面。上面那些看面積的門檻都不用
+    const long = pr.axes[0];
+    cap = { dir: null, area: 0 };
+    const tried = []; // 同一個方向只算一次
+    for (const f of faces) {
+      if (tried.some((n) => Math.abs(dot(n, f.n)) > 0.9999)) continue;
+      tried.push(f.n);
+      if (Math.abs(dot(f.n, long)) > 0.2 || Math.abs(f.n[1]) > 0.6) continue;
+      const d = dominant(f.n, faces);
+      if (d.area > cap.area) cap = d;
+    }
+    if (!cap.dir || cap.area < 0.12 * total) return null;
+  }
   const e3 = cap.dir;
-  if (!e3 || cap.area < 0.43 * total) return null; // 正反面不到總面積的 43%：不是平板（椽、額、月梁…）。飛子是 0.439，所以訂在這裡
-  let e2 = tilted ? cross(e3, pr.axes[0]) : dominant(pr.axes[1], faces.filter((f) => Math.abs(dot(f.n, e3)) < 0.1)).dir ?? pr.axes[1];
+  if (!e3) return null;
+  // 正反面不到總面積的 43%：不是平板（椽、額、月梁…）。飛子是 0.439，所以訂在這裡
+  // 例外是小方料（8 × 7 公分）：四面差不多大，正反面只有四成；「正反面 + 上下面」佔九成以上就算（椽、額都不到八成）
+  if (!beam && cap.area < 0.43 * total) {
+    const upDown = dominant(pr.axes[1], faces.filter((f) => Math.abs(dot(f.n, e3)) < 0.05)).area;
+    if (cap.area < 0.37 * total || cap.area + upDown < 0.9 * total) return null;
+  }
+  let e2 = tilted || beam ? cross(e3, pr.axes[0]) : dominant(pr.axes[1], faces.filter((f) => Math.abs(dot(f.n, e3)) < 0.1)).dir ?? pr.axes[1];
   const lean = dot(e2, e3);
   e2 = unit(e2.map((x, k) => x - lean * e3[k])); // 修成和 e3 垂直
   if (e2[1] < 0) e2 = e2.map((x) => -x);          // 朝上，華文才不會上下顛倒
@@ -926,7 +963,7 @@ function plateInfo(pr) {
   const W = Math.ceil((x1 - ox) / CELL) + PAD, H = Math.ceil((y1 - oy) / CELL) + PAD;
   let grid = new Uint8Array(W * H);
   for (const f of faces) {
-    if (Math.abs(dot(f.n, e3)) < 0.95) continue;
+    if (Math.abs(dot(f.n, e3)) < (beam ? 0.8 : 0.95)) continue;
     const t = f.v.map((i) => [(Q[i][0] - ox) / CELL, (Q[i][1] - oy) / CELL]);
     const ys = t.map((p) => p[1]);
     // 一列一列塗：找這一列和三角形三邊的交點，中間塗滿
@@ -969,7 +1006,7 @@ function plateInfo(pr) {
   const silhouette = filled * CELL * CELL; // 剪影面積（平方公尺）
   // 正反面加起來應該剛好是剪影的兩倍；差很多代表面是破的，或好幾層疊在一起
   const cover = cap.area / 2 / silhouette;
-  if (cover < 0.85 || cover > 1.2) return null;
+  if (!beam && (cover < 0.85 || cover > 1.2)) return null;
   const areaOf = (pts) => pts.reduce((a, [x, y], i) => { const [u, v] = pts[(i + 1) % pts.length]; return a + x * v - u * y; }, 0) / 2;
   let ring = null, ringArea = 0;
   for (const start of next.keys()) while (next.get(start).length) {
@@ -1009,8 +1046,8 @@ function plateInfo(pr) {
   const minX = Math.min(...xs), minY = Math.min(...ys);
   const w = Math.max(...xs) - minX, h = Math.max(...ys) - minY;
   // 輪廓不到外框的四成：不是單一構件的樣子（楔形大約四成五，所以門檻放在這裡），畫了緣道會繞錯，不畫
-  if (areaOf(pts) < 0.4 * w * h) return null;
-  return { e1, e2, e3, minX, minY, w, h, outline: pts.map(([x, y]) => [+x.toFixed(4), +y.toFixed(4)]) };
+  if (areaOf(pts) < (beam ? 0.2 : 0.4) * w * h) return null; // 連檐到轉角會翹起來，填不滿外框
+  return { capMin: beam ? 0.8 : 0.9, e1, e2, e3, minX, minY, w, h, outline: pts.map(([x, y]) => [+x.toFixed(4), +y.toFixed(4)]) };
 }
 
 /**
@@ -1025,7 +1062,9 @@ function plateInfo(pr) {
 function blockInfo(pr) {
   const [L0, M0, S0] = pr.pca;
   const ludou = L0 <= 0.52 && M0 >= L0 * 0.95 && S0 >= 0.17 && S0 <= 0.24; // 櫨枓：正方形，主軸是對角線
-  if (!ludou && !(L0 <= 0.40 && M0 >= L0 * 0.5 && S0 >= 0.08)) return null;
+  // 平盤枓：沒有枓耳，比一般的枓薄（5.5～6.3 公分），但一定接近正方形；不限正方形的話，合㭼、小方塊也會混進來
+  const pingpan = L0 <= 0.40 && M0 >= L0 * 0.9 && S0 >= 0.05 && S0 < 0.08;
+  if (!ludou && !pingpan && !(L0 <= 0.40 && M0 >= L0 * 0.5 && S0 >= 0.08)) return null;
   const Lp = pr.localPts, ref = pr.ref;
   let c4 = 0, s4 = 0;
   for (const t of ref.tris) {
@@ -1061,6 +1100,60 @@ function blockInfo(pr) {
   };
   // 面朝 a 的面（前後）：從 a 方向看，橫軸是 b；面朝 b 的面（左右）：橫軸是 a
   return { a, b, faces: [profile(b), profile(a)] };
+}
+
+/**
+ * 圓料（椽、槫、蜀柱、寶瓶）：八角柱或圓柱。
+ * 怎麼和方料分開：看繞著長軸一圈的面朝哪些方向。方料只有兩組互相垂直的方向；八角、圓的各方向平均。
+ *   把每個面的角度乘 4 再平均：方料的四面乘 4 之後是同一個角度（加起來很大），八角的會互相抵銷（接近 0）。
+ * 貼圖座標：u = 繞一圈的角度；v 的下面 3/4 = 身（從一頭到另一頭），上面 1/4 = 兩端的「頭」（椽頭要畫蓮華、明珠）。
+ * 回傳 { e1, s0, len, r, off: 頂點 → 離軸座標, th0 } 或 null
+ */
+function rodInfo(pr) {
+  const L = pr.localPts, ref = pr.ref, e1 = pr.axes[0];
+  const dot = (p, e) => p[0] * e[0] + p[1] * e[1] + p[2] * e[2];
+  const cross = (u, w) => [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+  const [l, m, s] = pr.pca;
+  if (l < 2 * m || m > 0.4) return null; // 要細長
+  if (m > 1.7 * s && l > 5) return null; // 十幾公尺、三角形截面的連檐，不是圓料
+  let a = cross(Math.abs(e1[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0], e1);
+  const al = Math.hypot(...a);
+  a = a.map((v) => v / al);
+  const b = cross(e1, a);
+  let c4 = 0, s4 = 0, side = 0;
+  for (const t of ref.tris) {
+    const [A, B, C] = [0, 1, 2].map((j) => L[ref.local.get(indices[t * 3 + j])]);
+    const n = cross(B.map((v, k) => v - A[k]), C.map((v, k) => v - A[k])), len = Math.hypot(...n);
+    if (!len || Math.abs(dot(n, e1)) / len > 0.6) continue; // 兩端的面不看
+    const th = Math.atan2(dot(n, b), dot(n, a));
+    c4 += len * Math.cos(4 * th); s4 += len * Math.sin(4 * th); side += len;
+  }
+  if (!side || Math.hypot(c4, s4) / side > 0.35) return null; // 方料
+  const S = L.map((p) => dot(p, e1)), s0 = Math.min(...S), len = Math.max(...S) - s0;
+  /** 一群頂點的截面：中心、寬 */
+  const section = (ps) => {
+    const [x, y] = [a, b].map((e) => { const v = ps.map((p) => dot(p, e)); return [Math.min(...v), Math.max(...v)]; });
+    return { c: [(x[0] + x[1]) / 2, (y[0] + y[1]) / 2], w: x[1] - x[0], h: y[1] - y[0] };
+  };
+  const round = (q) => Math.max(q.w, q.h) <= 1.7 * Math.min(q.w, q.h);
+  let secs = [section(L)];
+  if (!round(secs[0])) {
+    // 屋脊兩側的一對椽連成「人字形」，中間折了一次，整根的外框就變寬：
+    // 頂點只會在頭、中、尾三處，三處各量一次中心
+    const part = [0, 1, 2].map((q) => L.filter((_, i) => Math.round(2 * (S[i] - s0) / len) === q));
+    if (part.some((ps) => ps.length < 6)) return null;
+    secs = part.map(section);
+    if (!secs.every(round)) return null;
+  }
+  const r = Math.max(...secs.flatMap((q) => [q.w, q.h])) / 2;
+  /** 離軸的 (a, b) 座標；折的那種用最近一段的中心 */
+  const off = (p) => {
+    const { c } = secs[secs.length === 1 ? 0 : Math.round(2 * (dot(p, e1) - s0) / len)];
+    return [dot(p, a) - c[0], dot(p, b) - c[1]];
+  };
+  // 接縫放在離軸最遠的那個頂點的角度（八角柱的稜上），才不會切在面的中間
+  const far = L.map(off).reduce((x, q) => (Math.hypot(...q) > Math.hypot(...x) ? q : x));
+  return { e1, s0, len, r, off, th0: Math.atan2(far[1], far[0]) };
 }
 
 /**
@@ -1172,7 +1265,11 @@ async function writeMerged() {
     const dot = (p, e) => p[0] * e[0] + p[1] * e[1] + p[2] * e[2];
     const col = columnInfo(pr);
     const blk = col ? null : blockInfo(pr);
-    const ex = col || blk ? null : extrusionInfo(pr) ?? plateInfo(pr); // 第一種方法找不到，才用第二種
+    let ex = col || blk ? null : extrusionInfo(pr) ?? plateInfo(pr); // 第一種方法找不到，才用第二種
+    const rod = col || blk || ex ? null : rodInfo(pr);                 // 再來看是不是圓料（椽、槫、蜀柱）
+    // 最後是方料（額、梁、連檐）。太短、太大片的（台基、牆）不試
+    if (!col && !blk && !ex && !rod && pr.pca[0] > 3 * pr.pca[1] && pr.pca[1] < 0.8) ex = plateInfo(pr, true);
+    pr.paintRod = rod;
     pr.paint = ex;
     pr.paint4 = blk;
     pr.paintCol = col;
@@ -1228,6 +1325,27 @@ async function writeMerged() {
         else triUV.push([n0 + T[i], n0 + T[i + 1], n0 + T[i + 2]]);                        // 左右面
       }
     }
+    if (rod) {
+      const n0 = L.length, TAU = 2 * Math.PI;
+      const ab = L.map(rod.off);
+      const us = ab.map(([x, y]) => { const u = (((Math.atan2(y, x) - rod.th0) % TAU) + TAU) % TAU / TAU; return u > 0.9999 ? 0 : u; });
+      const vs = L.map((p) => 0.002 + 0.746 * (dot(p, rod.e1) - rod.s0) / rod.len);
+      uvPoints = [
+        ...us.map((u, i) => `${fmt(u, 4)} ${fmt(vs[i], 4)}`),                    // 身
+        ...us.map((u, i) => `${fmt(u < 0.5 ? u + 1 : u, 4)} ${fmt(vs[i], 4)}`),  // 身，跨接縫的三角形用
+        ...ab.map(([x, y]) => `${fmt(0.5 + 0.49 * x / rod.r, 4)} ${fmt(0.875 + 0.12 * y / rod.r, 4)}`), // 頭
+      ];
+      triUV = [];
+      for (let i = 0; i < T.length; i += 3) {
+        const v = [T[i], T[i + 1], T[i + 2]], [p0, p1, p2] = v.map((k) => L[k]);
+        const u = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]], w = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+        const tu = v.map((k) => us[k]);
+        if (Math.abs(dot(n, rod.e1)) / (Math.hypot(...n) || 1) > 0.6) triUV.push(v.map((k) => 2 * n0 + k));
+        else if (Math.max(...tu) - Math.min(...tu) > 0.5) triUV.push(v.map((k) => n0 + k));
+        else triUV.push(v);
+      }
+    }
     if (ex) {
       uvPoints = L.map((p) => `${fmt((dot(p, ex.e1) - ex.minX) / ex.w, 4)} ${fmt((dot(p, ex.e2) - ex.minY) / ex.h, 4)}`);
       uvPoints.push(SIDE_UV);
@@ -1238,7 +1356,7 @@ async function writeMerged() {
         const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], w = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
         const n = [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
         const len = Math.hypot(...n) || 1;
-        const cap = Math.abs(dot(n, ex.e3)) / len > 0.9; // 法向量和厚度方向平行 = 正面或背面
+        const cap = Math.abs(dot(n, ex.e3)) / len > (ex.capMin ?? 0.9); // 法向量和厚度方向平行 = 正面或背面
         triUV.push(cap ? [T[i], T[i + 1], T[i + 2]] : [side, side, side]);
       }
     }
@@ -1284,7 +1402,7 @@ async function writeMerged() {
     flush();
   }
   log(`合併模式：簡化比例 ${RATIO}，畫出 ${bakedTris.toLocaleString()} 個三角形、${shapeCount} 個 Shape；` +
-    `可上彩畫：擠出形狀 ${protos.filter((p) => p.paint).length} 個原型、枓之類的方塊 ${protos.filter((p) => p.paint4).length} 個原型、柱 ${protos.filter((p) => p.paintCol).length} 個原型`);
+    `可上彩畫：擠出形狀 ${protos.filter((p) => p.paint).length} 個原型、枓之類的方塊 ${protos.filter((p) => p.paint4).length} 個原型、柱 ${protos.filter((p) => p.paintCol).length} 個原型、圓料 ${protos.filter((p) => p.paintRod).length} 個原型`);
 }
 
 function writeInstanced() {
@@ -1334,6 +1452,8 @@ const meta = {
     ...(p.paint ? { paint: { outline: p.paint.outline, size: [r3(p.paint.w), r3(p.paint.h)] } } : {}),
     // 枓之類的方塊才有：前後面、左右面的側面輪廓（貼圖左半、右半）
     ...(p.paint4 ? { paint4: p.paint4.faces.map((f) => ({ outline: f.outline, size: [r3(f.w), r3(f.h)] })) } : {}),
+    // 圓料：圓周長、長度（公尺），walk.js 換成分°交給 paintRod
+    ...(p.paintRod ? { paintRod: { size: [r3(2 * Math.PI * p.paintRod.r), r3(p.paintRod.len)] } } : {}),
     // 柱：柱身圓周長、柱高、櫍高（公尺），walk.js 換成分°交給 paintColumn
     ...(p.paintCol ? { paintCol: { size: [r3(2 * Math.PI * p.paintCol.rb), r3(p.paintCol.h)], zhi: r3(p.paintCol.zhiH) } } : {}),
     area: +p.area.toFixed(4),
