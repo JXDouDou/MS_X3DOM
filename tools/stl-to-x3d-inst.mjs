@@ -214,6 +214,219 @@ function splitByEdges(pc) {
   for (let i = 0; i < n; i++) res.get(owner.get(root(i)) ?? first).tris.push(pc.tris[i]);
   return [...res.values()];
 }
+// ---- 第三次切：下昂和墊在它上下的小構件（斜面相貼） ----
+// 它們的接觸面旁邊有 1 公分的凹階，表面從凹階繞過去就連在一起，所以上面「看邊」的方法切不開。
+// 這裡改成從正面看：
+//   1. 投影到正面，畫成 2 公釐一格的圖
+//   2. 側面的兩邊都是實心 → 這是兩個構件貼在一起的接觸面，在圖上畫成「牆」
+//   3. 被牆隔開的區域，各是一個構件；三角形看它落在哪一區就歸哪一塊
+// 切出來最大的留在原位，其他的排到清單最後面 → 原有構件的編號盡量不變，人工標註的名稱才對得上。
+if (input.comps || args.includes('--split')) {
+  const extra = [];
+  let cut = 0;
+  for (let i = 0; i < pieces.length; i++) {
+    const parts = splitPlate(pieces[i]);
+    if (parts.length < 2) continue;
+    cut++;
+    pieces[i] = parts[0];
+    extra.push(...parts.slice(1));
+  }
+  for (const pc of extra) pieces.push(pc);
+  log(`沿接觸面切開相貼的板形構件：${cut} 塊 → ${cut + extra.length} 塊`);
+}
+// ---- 接回去：在正中央斷成兩半的額 ----
+// 原始檔是做好半邊再左右鏡像，正中央那一間的額在 x = 0 斷成兩根。
+// 外框左右對稱、都貼著 x = 0 的兩塊就接成一根，並拿掉斷面上的三角形（接起來後藏在裡面）。
+// 只接一間以內的（半根 2 公尺以下）：槫、方有二十幾公尺，接起來彩畫貼圖會不夠清楚。
+if (input.comps || args.includes('--split')) {
+  const EPS = 0.002; // 2 公釐
+  const box = (pc) => {
+    const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+    for (const t of pc.tris) for (let j = 0; j < 3; j++) for (let a = 0; a < 3; a++) {
+      const c = P[indices[t * 3 + j] * 3 + a];
+      if (c < mn[a]) mn[a] = c;
+      if (c > mx[a]) mx[a] = c;
+    }
+    return { pc, mn, mx };
+  };
+  const all = pieces.map(box);
+  const okLen = (b) => { const l = b.mx[0] - b.mn[0]; return l > 0.5 && l < 2 && l > 2 * Math.max(b.mx[1] - b.mn[1], b.mx[2] - b.mn[2]); };
+  const left = all.filter((b) => Math.abs(b.mx[0]) < EPS && okLen(b)), right = all.filter((b) => Math.abs(b.mn[0]) < EPS && okLen(b));
+  const onSeam = (t) => [0, 1, 2].every((j) => Math.abs(P[indices[t * 3 + j] * 3]) < EPS);
+  const gone = new Set();
+  for (const a of left) {
+    const b = right.find((r) => !gone.has(r.pc) && Math.abs(a.mn[0] + r.mx[0]) < EPS
+      && [1, 2].every((k) => Math.abs(a.mn[k] - r.mn[k]) < EPS && Math.abs(a.mx[k] - r.mx[k]) < EPS));
+    if (!b) continue;
+    a.pc.tris = [...a.pc.tris, ...b.pc.tris].filter((t) => !onSeam(t));
+    gone.add(b.pc);
+  }
+  const kept = pieces.filter((pc) => !gone.has(pc));
+  pieces.length = 0;
+  for (const pc of kept) pieces.push(pc);
+  log(`接回在正中央斷成兩半的構件：${gone.size} 根`);
+}
+/** 沿接觸面切開一塊板形的構件；傳回切好的塊（面積大的在前），不用切就傳回 [pc] */
+function splitPlate(pc) {
+  if (pc.tris.length < 200) return [pc]; // 黏在一起的都有 300 個以上三角形
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const cross = (u, w) => [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+  const unit = (v) => { const l = Math.hypot(...v) || 1; return v.map((x) => x / l); };
+  let total = 0;
+  const F = pc.tris.map((t) => {
+    const v = [0, 1, 2].map((j) => { const i = indices[t * 3 + j] * 3; return [P[i], P[i + 1], P[i + 2]]; });
+    const n = cross(v[1].map((x, k) => x - v[0][k]), v[2].map((x, k) => x - v[0][k]));
+    const l = Math.hypot(...n);
+    total += l / 2;
+    return { v, n: l ? n.map((x) => x / l) : [0, 0, 0], area: l / 2 };
+  });
+  // 厚度方向 e3：朝這個方向的面積最多（從最大的幾個三角形裡挑）
+  let e3 = null, capArea = 0;
+  for (const f of [...F].sort((a, b) => b.area - a.area).slice(0, 12)) {
+    const d = [0, 0, 0];
+    let s = 0;
+    for (const g of F) {
+      const q = dot(g.n, f.n);
+      if (Math.abs(q) < 0.9995) continue;
+      s += g.area;
+      for (let k = 0; k < 3; k++) d[k] += Math.sign(q) * g.n[k] * g.area;
+    }
+    if (s > capArea) { capArea = s; e3 = unit(d); }
+  }
+  if (!e3 || capArea < 0.45 * total) return [pc]; // 不是板形
+  // 正面的長邊方向 e1：頂點分布最長的方向（2D 主軸，用三角形面積加權）
+  const h1 = unit(cross(Math.abs(e3[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0], e3)), h2 = cross(e3, h1);
+  let sx = 0, sy = 0, sw = 0, xx = 0, yy = 0, xy = 0;
+  for (const f of F) for (const p of f.v) {
+    const x = dot(p, h1), y = dot(p, h2), w = f.area;
+    sx += x * w; sy += y * w; sw += w; xx += x * x * w; yy += y * y * w; xy += x * y * w;
+  }
+  const mxx = xx / sw - (sx / sw) ** 2, myy = yy / sw - (sy / sw) ** 2, mxy = xy / sw - sx * sy / sw / sw;
+  const th = Math.atan2(2 * mxy, mxx - myy) / 2;
+  let e1 = h1.map((v, k) => v * Math.cos(th) + h2[k] * Math.sin(th)), e2 = cross(e3, e1);
+  // 軸的正負向由形狀決定（往面積拖得比較長的那一頭），這樣左右鏡像的兩塊會切得一模一樣
+  const lean = (e) => {
+    const c = F.reduce((s, f) => s + f.area * f.v.reduce((a, p) => a + dot(p, e), 0) / 3, 0) / total;
+    return F.reduce((s, f) => s + f.area * f.v.reduce((a, p) => a + (dot(p, e) - c) ** 3, 0), 0) < 0 ? e.map((v) => -v) : e;
+  };
+  e1 = lean(e1); e2 = lean(e2);
+  const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+  for (const f of F) {
+    f.q = f.v.map((p) => [dot(p, e1), dot(p, e2), dot(p, e3)]); // 換成 (長, 高, 厚) 座標
+    f.nz = dot(f.n, e3);
+    for (const q of f.q) for (let k = 0; k < 3; k++) { mn[k] = Math.min(mn[k], q[k]); mx[k] = Math.max(mx[k], q[k]); }
+  }
+  const thick = mx[2] - mn[2];
+  // 單一構件大多填滿外框；幾個斜著疊在一起的才會空一大半
+  if (thick > 0.2 || capArea / 2 > 0.6 * (mx[0] - mn[0]) * (mx[1] - mn[1])) return [pc];
+
+  // 1. 畫成圖：每格記正面、反面的深度
+  const C = 0.002, x0 = mn[0] - 4.37 * C, y0 = mn[1] - 4.37 * C, mid = (mn[2] + mx[2]) / 2;
+  const W = Math.ceil((mx[0] - x0) / C) + 5, H = Math.ceil((mx[1] - y0) / C) + 5;
+  const hi = new Float32Array(W * H).fill(-1e9), lo = new Float32Array(W * H).fill(1e9);
+  const at = (x, y) => Math.floor((y - y0) / C) * W + Math.floor((x - x0) / C);
+  /** 對三角形蓋到的每一格做 fn(格子編號) */
+  const eachCell = (f, fn) => {
+    const t = f.q.map((q) => [(q[0] - x0) / C, (q[1] - y0) / C]), ys = t.map((q) => q[1]);
+    for (let y = Math.ceil(Math.min(...ys) - 0.5); y <= Math.max(...ys) - 0.5; y++) {
+      const xs = [];
+      for (let j = 0; j < 3; j++) {
+        const [ax, ay] = t[j], [bx, by] = t[(j + 1) % 3];
+        if ((ay > y + 0.5) !== (by > y + 0.5)) xs.push(ax + (y + 0.5 - ay) * (bx - ax) / (by - ay));
+      }
+      if (xs.length < 2) continue;
+      for (let x = Math.ceil(Math.min(...xs) - 0.5); x <= Math.max(...xs) - 0.5; x++) fn(y * W + x);
+    }
+  };
+  const depth = (f) => (f.q[0][2] + f.q[1][2] + f.q[2][2]) / 3;
+  for (const f of F) if (Math.abs(f.nz) >= 0.95) {
+    const z = depth(f);
+    eachCell(f, (i) => { if (z > mid) hi[i] = Math.max(hi[i], z); else lo[i] = Math.min(lo[i], z); });
+  }
+  const isSolid = (i) => hi[i] > -1e8 && lo[i] < 1e8;
+  const solidAt = (x, y, z) => { const i = at(x, y); return hi[i] > z + 1e-4 && lo[i] < z - 1e-4; };
+  /** 在側面上均勻取點：fn(x, y, z, 往外 5 公釐的位移) */
+  const eachSample = (f, step, fn) => {
+    const m = unit([dot(f.n, e1), dot(f.n, e2)]).map((v) => v * 0.005), [a, b, c] = f.q;
+    const len = Math.max(...[0, 1, 2].map((j) => Math.hypot(...f.q[j].map((v, k) => v - f.q[(j + 1) % 3][k]))));
+    const n = Math.max(3, Math.ceil(len / step));
+    for (let i = 0; i <= n; i++) for (let j = 0; j <= n - i; j++) {
+      const u = i / n, v = j / n, w = 1 - u - v;
+      fn(w * a[0] + u * b[0] + v * c[0], w * a[1] + u * b[1] + v * c[1], w * a[2] + u * b[2] + v * c[2], m);
+    }
+  };
+
+  // 2. 牆：側面的兩邊都是實心。厚度分 10 格，蓋住一半以上才算（只有淺淺的凹階不算）
+  const bins = new Uint16Array(W * H);
+  for (const f of F) if (Math.abs(f.nz) < 0.3 && f.area) eachSample(f, C / 1.2, (x, y, z, m) => {
+    if (solidAt(x + m[0], y + m[1], z) && solidAt(x - m[0], y - m[1], z)) bins[at(x, y)] |= 1 << Math.min(9, Math.floor((z - mn[2]) / thick * 10));
+  });
+  const near = [0, 1, -1, W, -W]; // 自己和上下左右
+  const wall = new Uint8Array(W * H);
+  for (let i = W; i < W * H - W; i++) {
+    let b = 0, n = 0;
+    for (const d of near) b |= bins[i + d];
+    for (; b; b >>= 1) n += b & 1;
+    if (n >= 5) for (const d of near) wall[i + d] = 1;
+  }
+
+  // 3. 牆隔出來的區域（flood fill，像小畫家的油漆桶）
+  const lab = new Int32Array(W * H), regions = [];
+  for (let i = 0; i < W * H; i++) {
+    if (!isSolid(i) || wall[i] || lab[i]) continue;
+    const id = regions.length + 1, stack = [i];
+    let size = 0;
+    lab[i] = id;
+    while (stack.length) {
+      const c = stack.pop();
+      size++;
+      for (const d of near) if (isSolid(c + d) && !wall[c + d] && !lab[c + d]) { lab[c + d] = id; stack.push(c + d); }
+    }
+    regions.push({ id, size });
+  }
+  const cells = regions.reduce((s, r) => s + r.size, 0);
+  const big = regions.filter((r) => r.size > 0.08 * cells).sort((a, b) => b.size - a.size);
+  if (big.length < 2) return [pc];
+  // 太小的區域、牆、還有外面的空白：交給最近的大區域（從大區域一圈一圈往外長）
+  const keep = new Set(big.map((r) => r.id));
+  let ring = [];
+  for (let i = 0; i < W * H; i++) if (keep.has(lab[i])) ring.push(i); else lab[i] = 0;
+  while (ring.length) {
+    const next = [];
+    for (const c of ring) for (const d of near) if (lab[c + d] === 0) { lab[c + d] = lab[c]; next.push(c + d); }
+    ring = next;
+  }
+
+  // 每個三角形投票：正反面看蓋到的格子；側面看「實心的那一邊」是哪一區
+  const res = new Map(big.map((r) => [r.id, { tris: [], comp: pc.comp }]));
+  const order = new Map(big.map((r, i) => [r.id, i])); // 大區域的名次（0 = 最大）
+  const contact = new Set(); // 已經分出去的接觸面
+  F.forEach((f, i) => {
+    const votes = new Map();
+    const vote = (id, w) => votes.set(id, (votes.get(id) ?? 0) + w);
+    let both = 0, all = 0;
+    if (Math.abs(f.nz) >= 0.95) eachCell(f, (c) => vote(lab[c], 1));
+    else if (f.area) eachSample(f, 0.01, (x, y, z, m) => {
+      const p = solidAt(x + m[0], y + m[1], z), q = solidAt(x - m[0], y - m[1], z);
+      const P1 = lab[at(x + m[0], y + m[1])], Q1 = lab[at(x - m[0], y - m[1])];
+      all++;
+      if (p && q && P1 !== Q1) { both++; vote(P1, 0.01); vote(Q1, 0.01); }
+      else { if (p) vote(P1, 1); if (q) vote(Q1, 1); }
+    });
+    if (!votes.size) vote(lab[at((f.q[0][0] + f.q[1][0] + f.q[2][0]) / 3, (f.q[0][1] + f.q[1][1] + f.q[2][1]) / 3)], 1); // 太小、取不到點：看重心那一格
+    const rank = [...votes].sort((a, b) => b[1] - a[1] || order.get(a[0]) - order.get(b[0])).map(([id]) => id);
+    let id = rank[0];
+    if (both > all / 2 && rank.length > 1) {
+      // 接觸面在原檔常有重疊的兩片：第一片給比較大的那塊，第二片給比較小的
+      const pair = rank.slice(0, 2).sort((a, b) => order.get(a) - order.get(b));
+      const key = [0, 1, 2].map((j) => indices[pc.tris[i] * 3 + j]).sort((a, b) => a - b).join();
+      id = contact.has(key) ? pair[1] : pair[0];
+      contact.add(key);
+    }
+    res.get(id).tris.push(pc.tris[i]);
+  });
+  return big.map((r) => res.get(r.id));
+}
 // 每一塊：頂點（依第一次出現的順序）、包圍盒
 for (const pc of pieces) {
   const seen = new Map();
@@ -650,6 +863,157 @@ function extrusionInfo(pr) {
 }
 
 /**
+ * 第二種找輪廓的方法：extrusionInfo 找不到時才用（有栱眼的華栱、慢栱，和下昂）。
+ * extrusionInfo 看「頂點」有沒有落在正反兩面，遇到兩種情況會失敗：
+ *   1. 側面刻了栱眼：凹下去 1 公分的那一面也有很多頂點，正反面的頂點就不到 60%
+ *   2. 形狀不對稱：主軸分析算出的厚度方向會歪幾度，正面對不齊
+ * 這裡改看「面積」和「剪影」：
+ *   1. 厚度方向 = 最多面積朝向的方向（不受頂點分布影響）
+ *   2. 輪廓 = 正反面投影成剪影，再描外框（凹下去的面也在剪影裡，栱眼不會變成缺口）
+ * 回傳格式和 extrusionInfo 相同；不是單純的平板就回傳 null。
+ */
+function plateInfo(pr) {
+  const L = pr.localPts, ref = pr.ref;
+  const dot = (p, e) => p[0] * e[0] + p[1] * e[1] + p[2] * e[2];
+  const unit = (v) => { const l = Math.hypot(...v) || 1; return v.map((x) => x / l); };
+  const cross = (u, w) => [u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]];
+  // 每個三角形的頂點、法向量（朝哪裡）、面積
+  const faces = [];
+  for (const t of ref.tris) {
+    const v = [0, 1, 2].map((j) => ref.local.get(indices[t * 3 + j]));
+    const [a, b, c] = v.map((i) => L[i]);
+    const n = cross([b[0] - a[0], b[1] - a[1], b[2] - a[2]], [c[0] - a[0], c[1] - a[1], c[2] - a[2]]);
+    const len = Math.hypot(...n);
+    if (len) faces.push({ v, n: n.map((x) => x / len), area: len / 2 });
+  }
+  /** 在 guess 附近（25° 內），找「最多面積朝向它」的方向 */
+  const dominant = (guess, list) => {
+    let best = null, area = 0;
+    for (const f of list) {
+      if (Math.abs(dot(f.n, guess)) < 0.9) continue;
+      let sum = 0;
+      const dir = [0, 0, 0];
+      for (const g of list) {
+        const d = dot(g.n, f.n);
+        if (Math.abs(d) < 0.9995) continue; // 差不到 2° 的才算同一個方向（正面、反面都算）
+        sum += g.area;
+        for (let k = 0; k < 3; k++) dir[k] += Math.sign(d) * g.n[k] * g.area;
+      }
+      if (sum > area) { area = sum; best = unit(dir); }
+    }
+    return { dir: best, area };
+  };
+  // ---- 1. 方向：e3 = 厚度，e2 = 構件的「高」，e1 = 長 ----
+  const total = faces.reduce((s, f) => s + f.area, 0);
+  let cap = dominant(pr.axes[2], faces);
+  // 截面接近正方形時，主軸會歪到對角線上（差 45°），附近一個面都沒有：改用整塊面積最多的方向
+  const tilted = !cap.dir;
+  if (tilted) cap = faces.reduce((m, f) => { const d = dominant(f.n, faces); return d.area > m.area ? d : m; }, cap);
+  const e3 = cap.dir;
+  if (!e3 || cap.area < 0.43 * total) return null; // 正反面不到總面積的 43%：不是平板（椽、額、月梁…）。飛子是 0.439，所以訂在這裡
+  let e2 = tilted ? cross(e3, pr.axes[0]) : dominant(pr.axes[1], faces.filter((f) => Math.abs(dot(f.n, e3)) < 0.1)).dir ?? pr.axes[1];
+  const lean = dot(e2, e3);
+  e2 = unit(e2.map((x, k) => x - lean * e3[k])); // 修成和 e3 垂直
+  if (e2[1] < 0) e2 = e2.map((x) => -x);          // 朝上，華文才不會上下顛倒
+  const e1 = cross(e2, e3);
+
+  // ---- 2. 剪影：正反面的三角形投影到平面，塗在 1 公釐的格子上 ----
+  const Q = L.map((p) => [dot(p, e1), dot(p, e2)]);
+  const CELL = 0.001, PAD = 4;
+  const range = (k) => Q.reduce(([lo, hi], q) => [Math.min(lo, q[k]), Math.max(hi, q[k])], [Infinity, -Infinity]);
+  const [x0, x1] = range(0), [y0, y1] = range(1);
+  const ox = x0 - PAD * CELL, oy = y0 - PAD * CELL;
+  const W = Math.ceil((x1 - ox) / CELL) + PAD, H = Math.ceil((y1 - oy) / CELL) + PAD;
+  let grid = new Uint8Array(W * H);
+  for (const f of faces) {
+    if (Math.abs(dot(f.n, e3)) < 0.95) continue;
+    const t = f.v.map((i) => [(Q[i][0] - ox) / CELL, (Q[i][1] - oy) / CELL]);
+    const ys = t.map((p) => p[1]);
+    // 一列一列塗：找這一列和三角形三邊的交點，中間塗滿
+    for (let y = Math.ceil(Math.min(...ys) - 0.5); y <= Math.max(...ys) - 0.5; y++) {
+      const xs = [];
+      for (let j = 0; j < 3; j++) {
+        const [ax, ay] = t[j], [bx, by] = t[(j + 1) % 3];
+        if ((ay > y + 0.5) !== (by > y + 0.5)) xs.push(ax + ((y + 0.5 - ay) * (bx - ax)) / (by - ay));
+      }
+      if (xs.length < 2) continue;
+      for (let x = Math.ceil(Math.min(...xs) - 0.5); x <= Math.max(...xs) - 0.5; x++) grid[y * W + x] = 1;
+    }
+  }
+  // 補 2 公釐以內的細縫：先往外長一格，再縮回一格
+  const spread = (src, val) => {
+    const d = src.slice();
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) {
+      const i = y * W + x;
+      if (src[i] !== val && (src[i - 1] === val || src[i + 1] === val || src[i - W] === val || src[i + W] === val)) d[i] = val;
+    }
+    return d;
+  };
+  grid = spread(spread(grid, 1), 0);
+
+  // ---- 3. 描外框：每個塗滿的格子，旁邊是空的那一側就是邊界；接成一圈一圈，取最大圈 ----
+  const next = new Map(); // 格點 → 下一個格點（逆時針）
+  const link = (xa, ya, xb, yb) => {
+    const a = ya * (W + 1) + xa, b = yb * (W + 1) + xb;
+    (next.get(a) ?? next.set(a, []).get(a)).push(b);
+  };
+  let filled = 0;
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    if (!grid[y * W + x]) continue;
+    filled++;
+    if (!grid[(y - 1) * W + x]) link(x, y, x + 1, y);
+    if (!grid[y * W + x + 1]) link(x + 1, y, x + 1, y + 1);
+    if (!grid[(y + 1) * W + x]) link(x + 1, y + 1, x, y + 1);
+    if (!grid[y * W + x - 1]) link(x, y + 1, x, y);
+  }
+  const silhouette = filled * CELL * CELL; // 剪影面積（平方公尺）
+  // 正反面加起來應該剛好是剪影的兩倍；差很多代表面是破的，或好幾層疊在一起
+  const cover = cap.area / 2 / silhouette;
+  if (cover < 0.85 || cover > 1.2) return null;
+  const areaOf = (pts) => pts.reduce((a, [x, y], i) => { const [u, v] = pts[(i + 1) % pts.length]; return a + x * v - u * y; }, 0) / 2;
+  let ring = null, ringArea = 0;
+  for (const start of next.keys()) while (next.get(start).length) {
+    const loop = [];
+    let cur = start;
+    do {
+      loop.push([ox + (cur % (W + 1)) * CELL, oy + Math.floor(cur / (W + 1)) * CELL]);
+      cur = next.get(cur).pop();
+    } while (cur !== start);
+    const a = areaOf(loop);
+    if (a > ringArea) { ringArea = a; ring = loop; }
+  }
+  if (!ring) return null;
+
+  // ---- 4. 格子邊界是鋸齒狀的，簡化成少數幾個轉角（Douglas-Peucker：離直線不到 1.5 公釐的點拿掉） ----
+  const simplify = (p) => {
+    const a = p[0], b = p.at(-1), dx = b[0] - a[0], dy = b[1] - a[1], len = Math.hypot(dx, dy);
+    let worst = 0, k = 0;
+    for (let i = 1; i < p.length - 1; i++) {
+      const d = len ? Math.abs((p[i][0] - a[0]) * dy - (p[i][1] - a[1]) * dx) / len : Math.hypot(p[i][0] - a[0], p[i][1] - a[1]);
+      if (d > worst) { worst = d; k = i; }
+    }
+    return worst > 0.0015 ? [...simplify(p.slice(0, k + 1)).slice(0, -1), ...simplify(p.slice(k))] : [a, b];
+  };
+  // 一圈沒有頭尾，先從離起點最遠的地方切成兩段再簡化
+  const away = (p) => Math.hypot(p[0] - ring[0][0], p[1] - ring[0][1]);
+  const far = ring.reduce((m, p, i) => (away(p) > away(ring[m]) ? i : m), 0);
+  let pts = [...simplify(ring.slice(0, far + 1)).slice(0, -1), ...simplify([...ring.slice(far), ring[0]]).slice(0, -1)];
+  // 吸附到 4 公釐內最近的真正頂點，去掉格子造成的誤差
+  pts = pts.map((p) => {
+    let hit = p, near = 0.004;
+    for (const q of Q) { const d = Math.hypot(q[0] - p[0], q[1] - p[1]); if (d < near) { near = d; hit = q; } }
+    return hit;
+  });
+  pts = pts.filter((p, i) => { const q = pts[(i + 1) % pts.length]; return Math.hypot(p[0] - q[0], p[1] - q[1]) > 1e-4; });
+  const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+  const minX = Math.min(...xs), minY = Math.min(...ys);
+  const w = Math.max(...xs) - minX, h = Math.max(...ys) - minY;
+  // 輪廓不到外框的四成：不是單一構件的樣子（楔形大約四成五，所以門檻放在這裡），畫了緣道會繞錯，不畫
+  if (areaOf(pts) < 0.4 * w * h) return null;
+  return { e1, e2, e3, minX, minY, w, h, outline: pts.map(([x, y]) => [+x.toFixed(4), +y.toFixed(4)]) };
+}
+
+/**
  * 枓之類的小方塊（尺寸門檻和 tools/dayang-groups.mjs 的「枓」規則相同，改的話兩邊一起改）。
  * 枓不是擠出形狀（下半部「欹」斜收），改成像彩畫鋪作頁一樣：前後面一張、左右面一張。
  *   1. 方向：直立面的法向量角度，用「4 倍角」平均（90° 一圈的方向才平均得起來），得到枓的方正方向 a、b
@@ -808,7 +1172,7 @@ async function writeMerged() {
     const dot = (p, e) => p[0] * e[0] + p[1] * e[1] + p[2] * e[2];
     const col = columnInfo(pr);
     const blk = col ? null : blockInfo(pr);
-    const ex = col || blk ? null : extrusionInfo(pr);
+    const ex = col || blk ? null : extrusionInfo(pr) ?? plateInfo(pr); // 第一種方法找不到，才用第二種
     pr.paint = ex;
     pr.paint4 = blk;
     pr.paintCol = col;
