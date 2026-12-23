@@ -234,6 +234,38 @@ if (input.comps || args.includes('--split')) {
   for (const pc of extra) pieces.push(pc);
   log(`沿接觸面切開相貼的板形構件：${cut} 塊 → ${cut + extra.length} 塊`);
 }
+// ---- 接回去：在正中央斷成兩半的額 ----
+// 原始檔是做好半邊再左右鏡像，正中央那一間的額在 x = 0 斷成兩根。
+// 外框左右對稱、都貼著 x = 0 的兩塊就接成一根，並拿掉斷面上的三角形（接起來後藏在裡面）。
+// 只接一間以內的（半根 2 公尺以下）：槫、方有二十幾公尺，接起來彩畫貼圖會不夠清楚。
+if (input.comps || args.includes('--split')) {
+  const EPS = 0.002; // 2 公釐
+  const box = (pc) => {
+    const mn = [Infinity, Infinity, Infinity], mx = [-Infinity, -Infinity, -Infinity];
+    for (const t of pc.tris) for (let j = 0; j < 3; j++) for (let a = 0; a < 3; a++) {
+      const c = P[indices[t * 3 + j] * 3 + a];
+      if (c < mn[a]) mn[a] = c;
+      if (c > mx[a]) mx[a] = c;
+    }
+    return { pc, mn, mx };
+  };
+  const all = pieces.map(box);
+  const okLen = (b) => { const l = b.mx[0] - b.mn[0]; return l > 0.5 && l < 2 && l > 2 * Math.max(b.mx[1] - b.mn[1], b.mx[2] - b.mn[2]); };
+  const left = all.filter((b) => Math.abs(b.mx[0]) < EPS && okLen(b)), right = all.filter((b) => Math.abs(b.mn[0]) < EPS && okLen(b));
+  const onSeam = (t) => [0, 1, 2].every((j) => Math.abs(P[indices[t * 3 + j] * 3]) < EPS);
+  const gone = new Set();
+  for (const a of left) {
+    const b = right.find((r) => !gone.has(r.pc) && Math.abs(a.mn[0] + r.mx[0]) < EPS
+      && [1, 2].every((k) => Math.abs(a.mn[k] - r.mn[k]) < EPS && Math.abs(a.mx[k] - r.mx[k]) < EPS));
+    if (!b) continue;
+    a.pc.tris = [...a.pc.tris, ...b.pc.tris].filter((t) => !onSeam(t));
+    gone.add(b.pc);
+  }
+  const kept = pieces.filter((pc) => !gone.has(pc));
+  pieces.length = 0;
+  for (const pc of kept) pieces.push(pc);
+  log(`接回在正中央斷成兩半的構件：${gone.size} 根`);
+}
 /** 沿接觸面切開一塊板形的構件；傳回切好的塊（面積大的在前），不用切就傳回 [pc] */
 function splitPlate(pc) {
   if (pc.tris.length < 200) return [pc]; // 黏在一起的都有 300 個以上三角形
@@ -366,7 +398,7 @@ function splitPlate(pc) {
   }
 
   // 每個三角形投票：正反面看蓋到的格子；側面看「實心的那一邊」是哪一區
-  const res = new Map(big.map((r) => [r.id, { tris: [], comp: pc.comp, cut: true }]));
+  const res = new Map(big.map((r) => [r.id, { tris: [], comp: pc.comp }]));
   const order = new Map(big.map((r, i) => [r.id, i])); // 大區域的名次（0 = 最大）
   const contact = new Set(); // 已經分出去的接觸面
   F.forEach((f, i) => {
@@ -873,10 +905,13 @@ function plateInfo(pr) {
   };
   // ---- 1. 方向：e3 = 厚度，e2 = 構件的「高」，e1 = 長 ----
   const total = faces.reduce((s, f) => s + f.area, 0);
-  const cap = dominant(pr.axes[2], faces);
+  let cap = dominant(pr.axes[2], faces);
+  // 截面接近正方形時，主軸會歪到對角線上（差 45°），附近一個面都沒有：改用整塊面積最多的方向
+  const tilted = !cap.dir;
+  if (tilted) cap = faces.reduce((m, f) => { const d = dominant(f.n, faces); return d.area > m.area ? d : m; }, cap);
   const e3 = cap.dir;
-  if (!e3 || cap.area < 0.45 * total) return null; // 正反面不到總面積的 45%：不是平板（椽、月梁…）
-  let e2 = dominant(pr.axes[1], faces.filter((f) => Math.abs(dot(f.n, e3)) < 0.1)).dir ?? pr.axes[1];
+  if (!e3 || cap.area < 0.43 * total) return null; // 正反面不到總面積的 43%：不是平板（椽、額、月梁…）。飛子是 0.439，所以訂在這裡
+  let e2 = tilted ? cross(e3, pr.axes[0]) : dominant(pr.axes[1], faces.filter((f) => Math.abs(dot(f.n, e3)) < 0.1)).dir ?? pr.axes[1];
   const lean = dot(e2, e3);
   e2 = unit(e2.map((x, k) => x - lean * e3[k])); // 修成和 e3 垂直
   if (e2[1] < 0) e2 = e2.map((x) => -x);          // 朝上，華文才不會上下顛倒
@@ -973,8 +1008,8 @@ function plateInfo(pr) {
   const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
   const minX = Math.min(...xs), minY = Math.min(...ys);
   const w = Math.max(...xs) - minX, h = Math.max(...ys) - minY;
-  // 輪廓只佔外框不到六成：好幾個構件黏成一塊（例如帶著一串華頭子的下昂），畫了緣道會繞錯，不畫
-  if (areaOf(pts) < (pr.ref.cut ? 0.4 : 0.6) * w * h) return null; // 沿接觸面切開過的（ref.cut）已經是單一構件，尖的也沒關係，放寬到 40%
+  // 輪廓不到外框的四成：不是單一構件的樣子（楔形大約四成五，所以門檻放在這裡），畫了緣道會繞錯，不畫
+  if (areaOf(pts) < 0.4 * w * h) return null;
   return { e1, e2, e3, minX, minY, w, h, outline: pts.map(([x, y]) => [+x.toFixed(4), +y.toFixed(4)]) };
 }
 
