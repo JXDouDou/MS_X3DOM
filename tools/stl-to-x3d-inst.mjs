@@ -1025,7 +1025,9 @@ function plateInfo(pr) {
 function blockInfo(pr) {
   const [L0, M0, S0] = pr.pca;
   const ludou = L0 <= 0.52 && M0 >= L0 * 0.95 && S0 >= 0.17 && S0 <= 0.24; // 櫨枓：正方形，主軸是對角線
-  if (!ludou && !(L0 <= 0.40 && M0 >= L0 * 0.5 && S0 >= 0.08)) return null;
+  // 平盤枓：沒有枓耳，比一般的枓薄（5.5～6.3 公分），但一定接近正方形；不限正方形的話，合㭼、小方塊也會混進來
+  const pingpan = L0 <= 0.40 && M0 >= L0 * 0.9 && S0 >= 0.05 && S0 < 0.08;
+  if (!ludou && !pingpan && !(L0 <= 0.40 && M0 >= L0 * 0.5 && S0 >= 0.08)) return null;
   const Lp = pr.localPts, ref = pr.ref;
   let c4 = 0, s4 = 0;
   for (const t of ref.tris) {
