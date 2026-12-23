@@ -297,14 +297,16 @@ const DANFEN = {
       const parts = chi <= 1 ? 5 : chi < 2 ? 6 : 7;
       const bw = guang / parts;                         // 八白的寬（「各當中以一分為八白」）
       const gap = bw;                                   // 「其隔之長隨白之廣」
-      const bay = c.bay ?? 300;                         // 一間的長度（⚠ 示意值，和漫遊頁預設間廣相同）
+      const xs = c.outline.map((p) => p[0]), xMin = Math.min(...xs), xMax = Math.max(...xs);
+      const bay = c.oneBay ? xMax - xMin : c.bay ?? 300; // 一間的長度（⚠ 300 是示意值，和漫遊頁預設間廣相同）
       const whiteLen = (bay - 7 * gap) / 8;             // 一間裡 8 段白、7 段朱
       const yMid = (c.minY + c.maxY) / 2;
       c.g.fillStyle = FEN;
-      // 柱子在 x = 0，往左右各排一間；最靠柱的白段伸進柱裡（「入柱白」）
-      for (const s of [1, -1]) {
+      // 柱子在 x = 0，往左右各排一間；最靠柱的白段伸進柱裡（「入柱白」）。輪廓只有一間時，從最左邊往右排一次
+      const x0Bay = c.oneBay ? xMin : 0;
+      for (const s of c.oneBay ? [1] : [1, -1]) {
         for (let k = 0; k < 8; k++) {
-          const a = k * (whiteLen + gap), b = a + whiteLen;
+          const a = x0Bay + k * (whiteLen + gap), b = a + whiteLen;
           const [x0, x1] = s > 0 ? [a, b] : [-b, -a];
           const [cx0, cy0] = c.toCanvas(x0, yMid + bw / 2);
           const [cx1, cy1] = c.toCanvas(x1, yMid - bw / 2);
@@ -363,6 +365,7 @@ function inradius(pts) {
  * @param {object} [opts]
  * @param {'dougong'|'liang'} [opts.kind='dougong'] 枓栱之類，或樑額之類（緣道寬度不同）
  * @param {boolean} [opts.isE] 是不是額（丹粉刷飾要畫七朱八白）
+ * @param {boolean} [opts.oneBay] 額的輪廓剛好是一間（從一根柱到下一根柱）；不給的話是柱子在正中間、左右各一間
  * @param {number} [opts.cunPerFen] 1 分° 幾寸（「不得過一寸」這類絕對尺寸要用）
  * @param {number} [opts.variant] 五彩遍裝的間裝：0 = 紅地青棱、1 = 青地紅棱
  * @returns {Promise<null | {url:string, sideUV:[number, number]}>}
@@ -372,9 +375,11 @@ export function paintOutline(mesh, styleId, opts = {}) {
   const style = OUTLINE_STYLES[styleId];
   if (!style?.layout || !mesh.outline) return Promise.resolve(null);
   // 解析度：最多 16 px/分°，但長邊不超過 2048 像素（闌額、方很長，固定 16 會變成 5000 多像素）
-  const px = Math.min(16, 2048 / Math.max(...mesh.uvSize));
+  // 特別細長的（十幾公尺的連檐）放寬到 4096：它很窄，總像素不多，不放寬的話 2 分° 的緣道會糊掉
+  const [long, short] = [Math.max(...mesh.uvSize), Math.min(...mesh.uvSize)];
+  const px = Math.min(16, (long > 1000 && long > 12 * short ? 4096 : 2048) / long);
   const o = { kind: 'dougong', ...opts };
-  const key = [styleId, px, o.kind, o.isE, o.cunPerFen, o.variant, JSON.stringify(mesh.outline)].join('|');
+  const key = [styleId, px, o.kind, o.isE, o.oneBay, o.cunPerFen, o.variant, JSON.stringify(mesh.outline)].join('|');
   if (!outlineCache.has(key)) outlineCache.set(key, drawOutline(mesh, style, px, o));
   return outlineCache.get(key);
 }
@@ -732,6 +737,84 @@ async function drawLotus([uW, uH], lotus) {
       g.lineWidth = 2 * bw * (k + 1);
       g.strokeStyle = lotus.petals[k];
       g.stroke(petal);
+    }
+    g.restore();
+  }
+  const blob = await new Promise((ok) => canvas.toBlob(ok));
+  return URL.createObjectURL(blob);
+}
+
+// =============================================================
+// 第五部分：圓料（椽、槫、蜀柱）
+// -------------------------------------------------------------
+// 依據卷十四：
+//   棱間裝  ：「椽素綠身，其頭作明珠蓮華」
+//   五彩遍裝：「如飛子遍地華，即椽用素地錦」—— 這裡的飛子已經鋪滿華文，所以椽用錦（和柱頭一樣先用簡化菱格）
+//   碾玉裝  ：椽頭作明珠或蓮華，身內「碾玉或素綠」，這裡用素綠
+//   丹粉刷飾：「柱身、椽、檩……皆通刷土朱」，椽頭刷丹
+// ⚠ 槫（檩）只有丹粉刷飾寫到，其他幾種暫時和椽身畫得一樣；蜀柱沒有單獨寫，暫時跟著柱身的顏色；
+//   寶瓶卷十四沒有提到，暫時當成蜀柱處理。
+// 貼圖的排法（和 tools/stl-to-x3d-inst.mjs 的 rodInfo 一致）：下面 3/4 是身（橫 = 繞一圈、直 = 長），上面 1/4 是頭
+// =============================================================
+const LIANHUA = { ground: '#1d3b8c', petals: [QING.hua, QING.er, QING.da], zhu: FEN };
+const SU_LU = { body: LU.er, head: LIANHUA, post: LU.er };
+const ROD_STYLES = {
+  qingLu: SU_LU, luQing: SU_LU, sanYun: SU_LU, sanYunHong: SU_LU,
+  danfen: { body: TU_ZHU, head: HUANG_DAN, post: TU_ZHU },
+  nianyu: { body: LU.er, head: LIANHUA, post: LU.er },
+  wucai: { body: LU.er, jin: true, head: { ...LIANHUA, ground: ZHU.shen }, post: '#a84848' },
+};
+const rodCache = new Map();
+/**
+ * @param {number[]} size 圓周長、長度（分°）
+ * @param {string} styleId OUTLINE_STYLES 的 key
+ * @param {'chuan'|'tuan'|'post'} role 椽（有椽頭）、槫、蜀柱之類的短柱
+ * @returns {Promise<string|null>} 貼圖網址
+ */
+export function paintRod([C, len], styleId, role) {
+  const st = ROD_STYLES[styleId];
+  if (!st) return Promise.resolve(null);
+  const jin = st.jin && role !== 'post';
+  // 單色的身和長短無關，全部共用一張；有錦的才依長度（10 分° 一級）各畫一張
+  const L = jin ? Math.max(10, Math.round(len / 10) * 10) : 40;
+  const key = [styleId, role, jin && Math.round(C), L].join('|');
+  if (!rodCache.has(key)) rodCache.set(key, drawRod(Math.round(C), L, st, role, jin));
+  return rodCache.get(key);
+}
+
+async function drawRod(C, len, st, role, jin) {
+  const canvas = document.createElement('canvas');
+  const w = canvas.width = 128;
+  const px = w / C;                                   // 身：1 分° 幾像素
+  // 一般椽 3 公尺多，1536 夠用；槫有十幾公尺，放寬到 3072，菱格才不會糊成一片
+  const bodyH = Math.min(role === 'tuan' ? 3072 : 1536, Math.max(96, Math.round(len * px)));
+  const h = canvas.height = Math.round(bodyH / 0.75);
+  const headH = h - bodyH;
+  const g = canvas.getContext('2d');
+  g.fillStyle = role === 'post' ? st.post : st.body;
+  g.fillRect(0, 0, w, h);
+  if (jin) drawJin(g, { w, px, row: (y) => h - (y / len) * bodyH }, 0, len);
+  if (role === 'chuan') {
+    // 椽頭：畫在 100×100 的方格裡，再壓成頭那一區的大小
+    g.save();
+    g.beginPath(); g.rect(0, 0, w, headH); g.clip();
+    g.scale(w / 100, headH / 100);
+    const hd = st.head;
+    g.fillStyle = hd.ground ?? hd;
+    g.fillRect(0, 0, 100, 100);
+    if (hd.petals) {
+      const N = 8;                                    // ⚠ 瓣數原文未載
+      for (let i = 0; i < N; i++) {
+        g.save();
+        g.translate(50, 50); g.rotate((i * 2 * Math.PI) / N);
+        hd.petals.forEach((col, k) => {               // 淺色在外、深色壓心
+          g.fillStyle = col;
+          g.beginPath(); g.ellipse(0, -29, 11 - k * 3, 17 - k * 4.5, 0, 0, 2 * Math.PI); g.fill();
+        });
+        g.restore();
+      }
+      g.fillStyle = MO; g.beginPath(); g.arc(50, 50, 15, 0, 2 * Math.PI); g.fill();
+      g.fillStyle = hd.zhu; g.beginPath(); g.arc(50, 50, 12, 0, 2 * Math.PI); g.fill(); // 明珠
     }
     g.restore();
   }

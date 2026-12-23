@@ -7,7 +7,7 @@ import caiData from './data/cai-deng.json';
 import { buildHall } from './lib/hall.js';
 import { createScene, gridMarkup } from './lib/x3d-scene.js';
 import { createWalker } from './lib/walker.js';
-import { OUTLINE_STYLES, STYLES, paintOutline, paintColumn, paintZhi, solidTexture } from './lib/caihua.js';
+import { OUTLINE_STYLES, STYLES, paintOutline, paintColumn, paintRod, paintZhi, solidTexture } from './lib/caihua.js';
 import { columnZones } from './lib/column.js';
 
 const $ = (id) => document.getElementById(id);
@@ -268,7 +268,7 @@ function applyScheme() {
   if (!m || !groups) return;
   const ns = EXT[state.source].ns;
   m.protos.forEach((pr, p) => {
-    const tex = (pr.paint || pr.paint4 || pr.paintCol) && document.getElementById(`${ns}__t${p}`);
+    const tex = (pr.paint || pr.paint4 || pr.paintCol || pr.paintRod) && document.getElementById(`${ns}__t${p}`);
     if (tex) {
       const url = painted.get(p) ?? solidTexture(protoHex(p));
       if (tex.getAttribute('url') !== `"${url}"`) {
@@ -391,10 +391,20 @@ async function repaintModel() {
       if (cs) jobs.push(paintModelColumn(pr.paintCol, cs, fenPerM).then((url) => url && [p, url]));
       return;
     }
-    const kind = (pr.paint || pr.paint4) && groups.paint?.[m.protoCat[p]?.key];
-    if (!kind) return;
+    const kind = groups.paint?.[m.protoCat[p]?.key];
+    if (!kind) return; // 這個類別不上彩畫（台基、牆…）
+    const nameKey = m.protoName?.[p]?.key;
+    if (pr.paintRod) {
+      // 圓料：椽、槫，其他（蜀柱、寶瓶）當短柱
+      const role = nameKey === 'chuan' || nameKey === 'tuan' ? nameKey : 'post';
+      jobs.push(paintRod(pr.paintRod.size.map((v) => v * fenPerM), styleId, role).then((url) => url && [p, url]));
+      return;
+    }
+    if (!pr.paint && !pr.paint4) return;
     // 五彩遍裝的間裝：枓用青地，其他用紅地（和彩畫鋪作頁一樣交錯）
     const opts = { kind, cunPerFen, variant: m.protoCat[p].key === 'dou' ? 1 : 0 };
+    // 闌額：丹粉刷飾要「七朱八白」；每根額剛好一間長。由額原文沒有說，不畫
+    if (nameKey === 'lane') Object.assign(opts, { isE: true, oneBay: true });
     if (pr.paint4) jobs.push(paintAtlas(pr.paint4.map(toMesh), styleId, opts).then((url) => url && [p, url]));
     else jobs.push(paintOutline(toMesh(pr.paint), styleId, opts).then((r) => r && [p, r.url]));
   });

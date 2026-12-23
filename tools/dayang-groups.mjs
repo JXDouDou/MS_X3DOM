@@ -259,7 +259,8 @@ const out = {
   // → 這個模型是用「1 分° = 1 公分」建的。彩畫的色帶寬度（分°）就用這個換算
   fenPerM: 100,
   // 哪些類別要畫彩畫，以及用哪一種緣道寬度（caihua.js 的 kind：枓栱類 dougong、樑額類 liang）
-  paint: { gong: 'dougong', dou: 'dougong', long: 'liang' },
+  // other：駝峯、鋪作裡還沒分類的小料、寶瓶（卷十四把駝峯列在「枓栱之類」）
+  paint: { gong: 'dougong', dou: 'dougong', long: 'liang', other: 'dougong' },
   // 精確名稱（家族編號 → 名稱、材分、實測、法式條文）。漫遊頁的構件資訊和「依構件名稱」上色用
   names,
   categories: cats.map(({ key, name, families }) => ({ key, name, families: families.sort((a, b) => a - b) })),
