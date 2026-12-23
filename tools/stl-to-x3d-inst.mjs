@@ -155,7 +155,8 @@ if (input.comps || args.includes('--split')) {
   const out2 = [];
   for (const pc of pieces) out2.push(...splitByEdges(pc));
   pieces.length = 0;
-  for (const pc of out2) pieces.push(pc);
+  // 薄長板排到最後面，其他構件的編號才不會跟著移動
+  for (const pc of [...out2.filter((q) => !q.late), ...out2.filter((q) => q.late)]) pieces.push(pc);
   log(`切開黏在一起的構件：${before.toLocaleString()} → ${pieces.length.toLocaleString()} 塊`);
 }
 function splitByEdges(pc) {
@@ -191,7 +192,23 @@ function splitByEdges(pc) {
   // 做到沒有變化為止。比外框是因為接觸面同時碰到兩個構件，光看共用邊會併錯邊。
   /** 把 b 併進 a，外框三邊總共會長大多少（公尺） */
   const grow = ([amn, amx], [bmn, bmx]) => [0, 1, 2].reduce((s, a) => s + Math.max(0, amn[a] - bmn[a]) + Math.max(0, bmx[a] - amx[a]), 0);
+  // 薄長板（厚 1.5～5 公分、長 50 公分以上）：不到 5 公分厚，上面沒算成構件。
+  // 但它如果從碰到的每個大塊都伸出去 30 公分以上，就是另一片板（例如插在交互枓口裡的那片），不能當碎片併回
+  const late = new Set();
+  for (const [r, l] of chunks) {
+    const [mn, mx] = box.get(r), d = mx.map((v, a) => v - mn[a]);
+    if (big.has(r) || l.length < 6 || Math.min(...d) < 0.015 || Math.min(...d) >= 0.05 || Math.max(...d) < 0.5) continue;
+    const touch = new Set();
+    for (const e of edges.values()) { const rs = e.map(root); if (rs.includes(r)) for (const g of rs) if (big.has(g)) touch.add(g); }
+    if ([...touch].every((g) => grow(box.get(g), box.get(r)) > 0.3)) late.add(r);
+  }
+  for (const r of late) big.add(r);
   const owner = new Map([...big].map((r) => [r, r]));
+  // 板子的側面在原檔有時和板子沒有共用邊，下面看邊會找不到：落在板子外框裡、長 30 公分以上的碎片直接歸板子
+  for (const r of late) for (const f of chunks.keys()) {
+    const [mn, mx] = box.get(f);
+    if (!owner.has(f) && Math.max(...mx.map((v, a) => v - mn[a])) > 0.3 && grow(box.get(r), box.get(f)) < 0.002) owner.set(f, r);
+  }
   for (let changed = true; changed;) {
     changed = false;
     const votes = new Map(); // 碎片 → { 大塊: 票數 }
@@ -210,7 +227,7 @@ function splitByEdges(pc) {
     }
   }
   const first = [...big][0]; // 只靠一個點碰到、沒有共用邊的碎片：給第一塊
-  const res = new Map([...big].map((r) => [r, { tris: [], comp: pc.comp }]));
+  const res = new Map([...big].map((r) => [r, { tris: [], comp: pc.comp, late: late.has(r) }]));
   for (let i = 0; i < n; i++) res.get(owner.get(root(i)) ?? first).tris.push(pc.tris[i]);
   return [...res.values()];
 }
@@ -910,7 +927,13 @@ function plateInfo(pr) {
   const tilted = !cap.dir;
   if (tilted) cap = faces.reduce((m, f) => { const d = dominant(f.n, faces); return d.area > m.area ? d : m; }, cap);
   const e3 = cap.dir;
-  if (!e3 || cap.area < 0.43 * total) return null; // 正反面不到總面積的 43%：不是平板（椽、額、月梁…）。飛子是 0.439，所以訂在這裡
+  if (!e3) return null;
+  // 正反面不到總面積的 43%：不是平板（椽、額、月梁…）。飛子是 0.439，所以訂在這裡
+  // 例外是小方料（8 × 7 公分）：四面差不多大，正反面只有四成；「正反面 + 上下面」佔九成以上就算（椽、額都不到八成）
+  if (cap.area < 0.43 * total) {
+    const upDown = dominant(pr.axes[1], faces.filter((f) => Math.abs(dot(f.n, e3)) < 0.05)).area;
+    if (cap.area < 0.37 * total || cap.area + upDown < 0.9 * total) return null;
+  }
   let e2 = tilted ? cross(e3, pr.axes[0]) : dominant(pr.axes[1], faces.filter((f) => Math.abs(dot(f.n, e3)) < 0.1)).dir ?? pr.axes[1];
   const lean = dot(e2, e3);
   e2 = unit(e2.map((x, k) => x - lean * e3[k])); // 修成和 e3 垂直
